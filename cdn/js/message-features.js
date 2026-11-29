@@ -739,32 +739,188 @@
             });
     }
 
-    // ===== ПОИСК =====
+    // ===== ГЛОБАЛЬНЫЙ ПОИСК (люди + группы + каналы + сообщения) =====
+    let globalSearchRequestId = 0;
+    window.globalSearchResults = [];
+    window.globalSearchGroups = [];
+    window.recentSearchItems = [];
+
+    // Подсветка совпадений: экранируем текст, затем оборачиваем находки.
+    function globalSearchHighlight(text, query) {
+        const s = String(text || '');
+        const q = String(query || '');
+        if (!q) return escapeHtml(s);
+        const lower = s.toLocaleLowerCase();
+        const needle = q.toLocaleLowerCase();
+        let out = '', pos = 0, idx = lower.indexOf(needle);
+        while (idx !== -1) {
+            out += escapeHtml(s.slice(pos, idx));
+            out += '<mark class="search-highlight">' + escapeHtml(s.slice(idx, idx + q.length)) + '</mark>';
+            pos = idx + q.length;
+            idx = lower.indexOf(needle, pos);
+        }
+        return out + escapeHtml(s.slice(pos));
+    }
+
+    function globalSearchSnippet(m, query) {
+        let text = m.content || '';
+        if (!text && m.file_name) text = '📎 ' + m.file_name;
+        if (!text) text = '[Медиафайл]';
+        text = String(text).replace(/\s+/g, ' ').trim();
+        const needle = String(query || '').toLowerCase();
+        const idx = needle ? text.toLowerCase().indexOf(needle) : -1;
+        if (idx > 90) {
+            text = '…' + text.slice(idx - 40, idx + 120) + '…';
+        } else if (text.length > 160) {
+            text = text.slice(0, 160) + '…';
+        }
+        return globalSearchHighlight(text, query);
+    }
+
+    function globalSearchTime(value) {
+        try {
+            const d = new Date(value);
+            if (isNaN(d.getTime())) return '';
+            return d.toLocaleString('ru', {
+                day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit'
+            });
+        } catch (e) { return ''; }
+    }
+
+    function closeGlobalSearch() {
+        globalSearchRequestId++;
+        const input = document.getElementById('globalSearch');
+        const r = document.getElementById('searchResults');
+        if (input) input.value = '';
+        if (r) { r.innerHTML = ''; r.classList.remove('active'); }
+    }
+
+    // Переход к найденному сообщению: открываем чат, просим окно истории
+    // вокруг нужного id и после отрисовки подсвечиваем сообщение.
+    function openGlobalSearchResult(index) {
+        const m = (window.globalSearchResults || [])[index];
+        if (!m) return;
+        const input = document.getElementById('globalSearch');
+        window.pendingGlobalMessage = {
+            id: m.id,
+            chat_id: m.chat_id,
+            open_id: m.open_id,
+            chat_type: m.chat_type,
+            query: (input ? input.value : '').trim()
+        };
+        closeGlobalSearch();
+        openChat(m.open_id, m.chat_type);
+    }
+
+    function openGlobalSearchChat(index) {
+        const g = (window.globalSearchGroups || [])[index];
+        if (!g) return;
+        closeGlobalSearch();
+        openChat(g.open_id, g.type);
+    }
+
+    function toggleGlobalSearchMore(btn) {
+        const group = btn && btn.closest('.search-msg-group');
+        if (!group) return;
+        const expanded = group.classList.toggle('expanded');
+        btn.textContent = expanded ? 'Свернуть' : ('Показать ещё ' + group.querySelectorAll('.search-msg-extra').length);
+    }
+
+    function focusPendingGlobalMessage() {
+        const p = window.pendingGlobalMessage;
+        if (!p) return;
+        window.pendingGlobalMessage = null;
+        setTimeout(() => {
+            const el = document.querySelector('.message[data-message-id="' + p.id + '"]');
+            if (!el) {
+                if (typeof showToast === 'function') showToast('Сообщение не загружено');
+                return;
+            }
+            el.scrollIntoView({ behavior: 'auto', block: 'center' });
+            el.classList.add('chat-search-active');
+            if (p.query) {
+                const textEl = el.querySelector('.message-text');
+                if (textEl && typeof highlightTextMatches === 'function') {
+                    highlightTextMatches(textEl, p.query);
+                }
+            }
+            setTimeout(() => {
+                el.classList.remove('chat-search-active');
+                const textEl = el.querySelector('.message-text');
+                if (textEl && typeof clearTextHighlights === 'function') clearTextHighlights(textEl);
+            }, 6000);
+        }, 150);
+    }
+
+    function joinGroupById(groupId) {
+        fetch('/api/join_group/id/' + groupId)
+            .then(r => r.json())
+            .then(d => {
+                if (d.success) {
+                    closeGlobalSearch();
+                    if (typeof loadGroupsList === 'function') loadGroupsList();
+                    openChat(groupId, 'group');
+                } else if (typeof showToast === 'function') {
+                    showToast(d.error || 'Не удалось вступить в группу');
+                }
+            })
+            .catch(() => { if (typeof showToast === 'function') showToast('Ошибка соединения'); });
+    }
+
+    function subscribeChannelById(channelId) {
+        fetch('/api/subscribe/channel/id/' + channelId)
+            .then(r => r.json())
+            .then(d => {
+                if (d.success) {
+                    closeGlobalSearch();
+                    if (typeof loadChannelsList === 'function') loadChannelsList();
+                    openChat(channelId, 'channel');
+                } else if (typeof showToast === 'function') {
+                    showToast(d.error || 'Не удалось подписаться');
+                }
+            })
+            .catch(() => { if (typeof showToast === 'function') showToast('Ошибка соединения'); });
+    }
+
+    function applyRecentSearch(index) {
+        const item = (window.recentSearchItems || [])[index];
+        if (!item) return;
+        const input = document.getElementById('globalSearch');
+        if (input) input.value = item.search_query;
+        searchAll();
+    }
+
     function searchAll() {
         const q = document.getElementById('globalSearch').value.trim();
         const r = document.getElementById('searchResults');
 
         if (q.length < 2) {
+            globalSearchRequestId++;
             r.classList.remove('active');
             return;
         }
 
+        const requestId = ++globalSearchRequestId;
+        r.innerHTML = '<div class="search-result-item">Поиск...</div>';
+        r.classList.add('active');
+
         fetch(`/api/search_all?q=${encodeURIComponent(q)}`)
             .then(res => res.json())
             .then(d => {
+                if (requestId !== globalSearchRequestId) return;
                 let h = '';
 
                 if (d.users && d.users.length) {
                     h += '<div class="recent-header">Пользователи</div>';
                     d.users.forEach(u => {
                         h += `
-                            <div class="search-result-item" onclick="openChat(${u.id}, 'personal'); document.getElementById('searchResults').classList.remove('active');">
+                            <div class="search-result-item" onclick="openChat(${u.id}, 'personal'); closeGlobalSearch();">
                                 <div class="search-result-avatar">
                                     ${u.is_banned ? `<span>❄</span>` : (u.avatar ? `<img src="/${u.avatar}">` : `<span>${(u.username || '?')[0].toUpperCase()}</span>`)}
                                 </div>
                                 <div class="search-result-info">
                                     <div class="search-result-name">${u.is_banned ? escapeHtml('Удалённый аккаунт') + '<span class="snow-emoji">❄</span>' : premiumNameHTML(u.display_name || u.username, u.id)}</div>
-                                    <div class="search-result-type">@${escapeHtml(u.username)} | ${u.phone}</div>
+                                    <div class="search-result-type">@${escapeHtml(u.username)} | ${escapeHtml(u.phone || '')}</div>
                                 </div>
                             </div>
                         `;
@@ -775,7 +931,7 @@
                     h += '<div class="recent-header">Группы</div>';
                     d.groups.forEach(g => {
                         h += `
-                            <div class="search-result-item" onclick="joinGroup('${g.invite_link}')">
+                            <div class="search-result-item" onclick="event.stopPropagation(); ${g.is_member ? `openChat(${g.id}, 'group'); closeGlobalSearch();` : `joinGroupById(${g.id});`}">
                                 <div class="search-result-avatar group">
                                     <span>👥</span>
                                 </div>
@@ -783,6 +939,7 @@
                                     <div class="search-result-name">${escapeHtml(g.name)}${g.username ? ` <span class="search-result-username">@${escapeHtml(g.username)}</span>` : ''}</div>
                                     <div class="search-result-type">${g.member_count || 0} участников</div>
                                 </div>
+                                ${g.is_member ? '' : '<button class="modal-btn modal-btn-primary" style="padding:6px 12px;font-size:12px;" onclick="event.stopPropagation(); joinGroupById(' + g.id + ')">Вступить</button>'}
                             </div>
                         `;
                     });
@@ -791,41 +948,81 @@
                 if (d.channels && d.channels.length) {
                     h += '<div class="recent-header">Каналы</div>';
                     d.channels.forEach(c => {
-                        if (c.is_subscribed) {
-                            h += `
-                                <div class="search-result-item" onclick="openChat(${c.id}, 'channel'); document.getElementById('searchResults').classList.remove('active');">
-                                    <div class="search-result-avatar channel">
-                                        <span>📢</span>
-                                    </div>
-                                    <div class="search-result-info">
-                                        <div class="search-result-name">${escapeHtml(c.name)}${c.username ? ` <span class="search-result-username">@${escapeHtml(c.username)}</span>` : ''}</div>
-                                        <div class="search-result-type">${c.subscriber_count || 0} подписчиков</div>
-                                    </div>
+                        h += `
+                            <div class="search-result-item" onclick="event.stopPropagation(); ${c.is_subscribed ? `openChat(${c.id}, 'channel'); closeGlobalSearch();` : `subscribeChannelById(${c.id});`}">
+                                <div class="search-result-avatar channel">
+                                    <span>📢</span>
                                 </div>
-                            `;
-                        } else {
-                            h += `
-                                <div class="search-result-item">
-                                    <div class="search-result-avatar channel">
-                                        <span>📢</span>
-                                    </div>
-                                    <div class="search-result-info">
-                                        <div class="search-result-name">${escapeHtml(c.name)}${c.username ? ` <span class="search-result-username">@${escapeHtml(c.username)}</span>` : ''}</div>
-                                        <div class="search-result-type">${c.subscriber_count || 0} подписчиков</div>
-                                    </div>
-                                    <button class="modal-btn modal-btn-primary" style="padding: 6px 12px; font-size: 12px;" onclick="event.stopPropagation(); subscribeChannel('${c.invite_link}')">
-                                        Подписаться
-                                    </button>
+                                <div class="search-result-info">
+                                    <div class="search-result-name">${escapeHtml(c.name)}${c.username ? ` <span class="search-result-username">@${escapeHtml(c.username)}</span>` : ''}</div>
+                                    <div class="search-result-type">${c.subscriber_count || 0} подписчиков</div>
                                 </div>
-                            `;
-                        }
+                                ${c.is_subscribed ? '' : '<button class="modal-btn modal-btn-primary" style="padding:6px 12px;font-size:12px;" onclick="event.stopPropagation(); subscribeChannelById(' + c.id + ')">Подписаться</button>'}
+                            </div>
+                        `;
                     });
+                }
+
+                // Сообщения всех чатов, сгруппированные по чату (как в Telegram).
+                const msgs = d.messages || [];
+                window.globalSearchResults = msgs;
+                if (msgs.length) {
+                    h += '<div class="recent-header">Сообщения <span class="search-result-count">' + msgs.length + '</span></div>';
+                    const groups = [];
+                    const byKey = {};
+                    msgs.forEach((m, i) => {
+                        m._gi = i;
+                        const key = m.chat_type + ':' + m.chat_id;
+                        if (!byKey[key]) {
+                            byKey[key] = {
+                                type: m.chat_type, id: m.chat_id, open_id: m.open_id,
+                                title: m.chat_title || 'Чат', avatar: m.chat_avatar, items: []
+                            };
+                            groups.push(byKey[key]);
+                        }
+                        byKey[key].items.push(m);
+                    });
+                    window.globalSearchGroups = groups;
+
+                    groups.forEach((g, gi) => {
+                        const avatar = g.avatar
+                            ? `<img src="/${escapeHtml(g.avatar).replace(/"/g, '%22')}">`
+                            : `<span>${g.type === 'group' ? '👥' : g.type === 'channel' ? '📢' : escapeHtml((g.title || '?')[0].toUpperCase())}</span>`;
+                        h += '<div class="search-msg-group" data-group-index="' + gi + '">';
+                        h += `<div class="search-msg-group-title" onclick="openGlobalSearchChat(${gi})">
+                            <div class="search-result-avatar ${g.type}">${avatar}</div>
+                            <div class="search-result-info">
+                                <div class="search-result-name">${escapeHtml(g.title)}</div>
+                                <div class="search-result-type">${g.items.length} ${g.items.length === 1 ? 'сообщение' : 'сообщений'}</div>
+                            </div>
+                            <i class="fas fa-chevron-right search-msg-arrow"></i>
+                        </div>`;
+                        g.items.forEach((m, mi) => {
+                            const author = m.sender_is_banned ? 'Удалённый аккаунт'
+                                : (m.display_name || m.username || 'Пользователь');
+                            h += `<div class="search-result-item search-msg-item${mi >= 3 ? ' search-msg-extra' : ''}" onclick="openGlobalSearchResult(${m._gi})">
+                                <div class="search-result-info">
+                                    <div class="search-result-name">${escapeHtml(author)}${m.is_mine ? ' <span class="search-msg-you">вы</span>' : ''}</div>
+                                    <div class="search-result-type">${globalSearchSnippet(m, q)}</div>
+                                </div>
+                                <div class="search-msg-date">${escapeHtml(globalSearchTime(m.created_at))}</div>
+                            </div>`;
+                        });
+                        if (g.items.length > 3) {
+                            h += '<button class="search-msg-more" onclick="toggleGlobalSearchMore(this)">Показать ещё ' + (g.items.length - 3) + '</button>';
+                        }
+                        h += '</div>';
+                    });
+                    if (msgs.length >= 120) {
+                        h += '<div class="search-result-note">Показаны первые 120 совпадений — уточните запрос</div>';
+                    }
                 }
 
                 r.innerHTML = h || '<div class="search-result-item">Ничего не найдено</div>';
                 r.classList.add('active');
             })
             .catch(err => {
+                if (requestId !== globalSearchRequestId) return;
                 console.error('Search error:', err);
                 r.innerHTML = '<div class="search-result-item">Ошибка поиска</div>';
                 r.classList.add('active');
@@ -833,14 +1030,19 @@
     }
 
     function showRecentSearches() {
+        const requestId = globalSearchRequestId;
         fetch('/api/recent_searches')
             .then(r => r.json())
             .then(s => {
+                // Пока грузились недавние запросы, пользователь мог начать
+                // печатать — не затираем свежие результаты поиска.
+                if (requestId !== globalSearchRequestId) return;
                 if (s && s.length) {
+                    window.recentSearchItems = s;
                     let h = '<div class="recent-header">Недавние поиски</div>';
-                    s.forEach(i => {
+                    s.forEach((i, idx) => {
                         h += `
-                            <div class="search-result-item" onclick="document.getElementById('globalSearch').value='${i.search_query}';searchAll();">
+                            <div class="search-result-item" onclick="applyRecentSearch(${idx})">
                                 <div class="search-result-avatar">
                                     <i class="fas fa-search"></i>
                                 </div>

@@ -367,6 +367,18 @@ function continueOpenChat(id, type) {
     let url = type === 'group' ? `/api/get_group/${id}` :
              (type === 'channel' ? `/api/get_channel/${id}` : `/api/get_chat/${id}`);
 
+    // Переход из глобального поиска: просим историю вокруг найденного
+    // сообщения (иначе оно может быть за пределами последних 100).
+    let pendingMsg = window.pendingGlobalMessage;
+    if (pendingMsg && !(pendingMsg.chat_type === type &&
+                        String(pendingMsg.open_id) === String(id))) {
+        window.pendingGlobalMessage = null;  // открыли другой чат — цель не актуальна
+        pendingMsg = null;
+    }
+    if (pendingMsg) {
+        url += (url.includes('?') ? '&' : '?') + 'around_id=' + pendingMsg.id;
+    }
+
     fetch(url)
         .then(r => r.json())
         .then(d => {
@@ -461,6 +473,8 @@ function continueOpenChat(id, type) {
             }
 
             displayMessages(d.messages || []);
+            if (typeof focusPendingGlobalMessage === 'function') focusPendingGlobalMessage();
+            else window.pendingGlobalMessage = null;
             showPinnedForCurrentChat();
             // восстанавливаем неотправленный текст этого чата
             if (typeof loadChatDraft === 'function') loadChatDraft();

@@ -4029,7 +4029,14 @@ def send_message(chat_id=None, group_id=None, channel_id=None, sender_id=None, c
     return message
 
 
-def get_messages(chat_id=None, group_id=None, channel_id=None, user_id=None, limit=100, offset=0):
+def get_messages(chat_id=None, group_id=None, channel_id=None, user_id=None, limit=100, offset=0, around_id=None):
+    """Лента сообщений.
+
+    around_id — id сообщения, вокруг которого нужно показать историю (для
+    перехода из глобального поиска, когда нужное сообщение не в последней
+    сотне). В этом случае окно сдвигается так, чтобы целевое сообщение
+    оказалось примерно по центру.
+    """
     conn = get_db()
     cur = dict_cursor(conn)
 
@@ -4051,6 +4058,38 @@ def get_messages(chat_id=None, group_id=None, channel_id=None, user_id=None, lim
     elif channel_id:
         cur.execute('UPDATE messages SET is_read = TRUE WHERE channel_id = %s AND sender_id != %s AND is_read = FALSE', (channel_id, user_id))
 
+    where = [
+        'm.is_deleted = FALSE',
+        "(m.expires_at IS NULL OR m.expires_at > (NOW() AT TIME ZONE 'UTC' + INTERVAL '3 hours'))",
+        'NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.message_id = m.id AND h.user_id = %s)'
+    ]
+    params = [user_id]
+
+    if chat_id:
+        where.append('m.chat_id = %s')
+        where.append('NOT EXISTS (SELECT 1 FROM blocked_users bu WHERE bu.user_id = %s AND bu.blocked_user_id = m.sender_id)')
+        params.extend([chat_id, user_id])
+    elif group_id:
+        where.append('m.group_id = %s')
+        params.append(group_id)
+    elif channel_id:
+        where.append('m.channel_id = %s')
+        params.append(channel_id)
+
+    if around_id:
+        # Считаем, сколько видимых сообщений до целевого, и сдвигаем окно.
+        try:
+            target = int(around_id)
+        except (TypeError, ValueError):
+            target = 0
+        if target > 0:
+            count_sql = 'SELECT COUNT(*) AS cnt FROM messages m WHERE ' + ' AND '.join(where) + ' AND m.id < %s'
+            cur.execute(count_sql, params + [target])
+            row = cur.fetchone()
+            before = int(row['cnt']) if row else 0
+            limit = max(1, int(limit))
+            offset = max(0, before - (limit // 2))
+
     query = '''
         SELECT m.*, u.username, u.display_name, u.avatar,
                u.is_banned as sender_is_banned,
@@ -4063,23 +4102,9 @@ def get_messages(chat_id=None, group_id=None, channel_id=None, user_id=None, lim
         LEFT JOIN messages r ON m.reply_to_id = r.id
         LEFT JOIN users ru ON r.sender_id = ru.id
         LEFT JOIN users fu ON m.forwarded_from_user_id = fu.id
-        WHERE m.is_deleted = FALSE AND (m.expires_at IS NULL OR m.expires_at > (NOW() AT TIME ZONE 'UTC' + INTERVAL '3 hours'))
-          AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.message_id = m.id AND h.user_id = %s)
+        WHERE ''' + ' AND '.join(where) + '''
+        ORDER BY m.created_at ASC LIMIT %s OFFSET %s
     '''
-    params = [user_id]
-
-    if chat_id:
-        query += ' AND m.chat_id = %s AND NOT EXISTS (SELECT 1 FROM blocked_users bu WHERE bu.user_id = %s AND bu.blocked_user_id = m.sender_id)'
-        params.append(chat_id)
-        params.append(user_id)
-    elif group_id:
-        query += ' AND m.group_id = %s'
-        params.append(group_id)
-    elif channel_id:
-        query += ' AND m.channel_id = %s'
-        params.append(channel_id)
-
-    query += ' ORDER BY m.created_at ASC LIMIT %s OFFSET %s'
     params.extend([limit, offset])
 
     cur.execute(query, params)
@@ -5830,6 +5855,109 @@ def search_messages_in_chat(chat_id, user_id, query, chat_type='personal'):
     finally:
         conn.close()
 
+
+def search_messages_global(user_id, query, limit=120):
+    """Глобальный поиск по сообщениям всех доступных чатов, групп и каналов.
+
+    Возвращает плоский список совпадений (сначала новые). Для каждого
+    сообщения есть метаданные чата: тип, id, название, аватар и open_id —
+    id, который нужно передать в openChat() (для личного чата — id собеседника).
+    """
+    query = (query or '').strip()
+    if not user_id or len(query) < 2:
+        return []
+
+    conn = get_db()
+    cur = dict_cursor(conn)
+    try:
+        # Экранируем спецсимволы LIKE, чтобы «%» и «_» не были шаблоном.
+        esc = query.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        like = '%' + esc + '%'
+
+        cur.execute('''
+            SELECT m.id, m.chat_id, m.group_id, m.channel_id, m.sender_id,
+                   m.content, m.file_name, m.file_type, m.created_at, m.edited_at,
+                   u.username, u.display_name, u.avatar,
+                   CASE WHEN m.sender_id = %s THEN 1 ELSE 0 END AS is_mine,
+                   CASE WHEN m.chat_id IS NOT NULL THEN 'personal'
+                        WHEN m.group_id IS NOT NULL THEN 'group'
+                        ELSE 'channel' END AS chat_type
+            FROM messages m
+            LEFT JOIN users u ON u.id = m.sender_id
+            WHERE (m.chat_id IN (SELECT id FROM chats WHERE user1_id = %s OR user2_id = %s)
+                   OR m.group_id IN (SELECT group_id FROM group_members WHERE user_id = %s)
+                   OR m.channel_id IN (SELECT channel_id FROM channel_subscribers WHERE user_id = %s))
+              AND m.is_deleted = FALSE
+              AND (m.expires_at IS NULL OR m.expires_at > (NOW() AT TIME ZONE 'UTC' + INTERVAL '3 hours'))
+              AND (m.content LIKE %s ESCAPE '\\' OR m.file_name LIKE %s ESCAPE '\\')
+              AND NOT EXISTS (SELECT 1 FROM message_hides h
+                              WHERE h.message_id = m.id AND h.user_id = %s)
+              AND (m.chat_id IS NULL OR NOT EXISTS (
+                  SELECT 1 FROM blocked_users bu
+                  WHERE bu.user_id = %s AND bu.blocked_user_id = m.sender_id))
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT %s
+        ''', (user_id, user_id, user_id, user_id, user_id,
+              like, like, user_id, user_id, int(limit)))
+        rows = [dict(r) for r in cur.fetchall()]
+        if not rows:
+            return []
+
+        personal_ids = sorted({r['chat_id'] for r in rows if r['chat_id']})
+        group_ids = sorted({r['group_id'] for r in rows if r['group_id']})
+        channel_ids = sorted({r['channel_id'] for r in rows if r['channel_id']})
+
+        personal = {}
+        if personal_ids:
+            ph = ','.join(['%s'] * len(personal_ids))
+            cur.execute('''
+                SELECT c.id,
+                       CASE WHEN c.user1_id = %s THEN c.user2_id ELSE c.user1_id END AS open_id,
+                       COALESCE(u.display_name, u.username, 'Избранное') AS chat_title,
+                       u.avatar AS chat_avatar
+                FROM chats c LEFT JOIN users u ON u.id =
+                    CASE WHEN c.user1_id = %s THEN c.user2_id ELSE c.user1_id END
+                WHERE c.id IN (''' + ph + ''')
+            ''', [user_id, user_id] + personal_ids)
+            personal = {r['id']: dict(r) for r in cur.fetchall()}
+
+        groups = {}
+        if group_ids:
+            ph = ','.join(['%s'] * len(group_ids))
+            cur.execute('SELECT id, name AS chat_title, avatar AS chat_avatar FROM groups WHERE id IN (' + ph + ')', group_ids)
+            groups = {r['id']: dict(r) for r in cur.fetchall()}
+
+        channels = {}
+        if channel_ids:
+            ph = ','.join(['%s'] * len(channel_ids))
+            cur.execute('SELECT id, name AS chat_title, avatar AS chat_avatar FROM channels WHERE id IN (' + ph + ')', channel_ids)
+            channels = {r['id']: dict(r) for r in cur.fetchall()}
+
+        out = []
+        for r in rows:
+            if r['chat_id']:
+                meta = personal.get(r['chat_id'])
+            elif r['group_id']:
+                meta = groups.get(r['group_id'])
+                if meta:
+                    meta = dict(meta)
+                    meta['open_id'] = r['group_id']
+            else:
+                meta = channels.get(r['channel_id'])
+                if meta:
+                    meta = dict(meta)
+                    meta['open_id'] = r['channel_id']
+            if not meta:
+                continue  # на всякий случай: чат мог исчезнуть между запросами
+            r['chat_id'] = r['chat_id'] or r['group_id'] or r['channel_id']
+            r['chat_title'] = meta.get('chat_title') or 'Чат'
+            r['chat_avatar'] = meta.get('chat_avatar')
+            r['open_id'] = meta.get('open_id')
+            out.append(r)
+        return out
+    finally:
+        conn.close()
+
 #----CALL----
 
 # database.py - добавьте в конец файла
@@ -7253,6 +7381,117 @@ def reorder_album(album_id, message_ids, user_id=None):
 
 
 # ---------- ЭКСПОРТ ДАННЫХ АККАУНТА ----------
+def _export_media_kind(msg):
+    """Класс вложения сообщения: photos / videos / files / None."""
+    ftype = (msg.get('file_type') or '').lower()
+    path = (msg.get('file_path') or '').lower()
+    if ftype in ('image', 'photo', 'picture', 'sticker') or path.endswith(
+            ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.heic')):
+        return 'photos'
+    if ftype in ('video', 'video_message', 'video_note') or path.endswith(
+            ('.mp4', '.mov', '.webm', '.mkv', '.avi', '.3gp')):
+        return 'videos'
+    if msg.get('file_path'):
+        return 'files'
+    return None
+
+
+def get_chat_export_data(user_id, scope, scope_id, include=None, limit=100000):
+    """Собирает историю одного чата/группы/канала для экспорта.
+
+    Проверяет участие пользователя. include — словарь флажков
+    messages/photos/videos/files. Для личного чата scope_id может быть как
+    id собеседника (из профиля), так и id самого чата.
+    """
+    include = {'messages': True, 'photos': True, 'videos': True, 'files': True,
+               **(include or {})}
+    try:
+        scope_id = int(scope_id)
+    except (TypeError, ValueError):
+        return None
+
+    conn = get_db()
+    cur = dict_cursor(conn)
+    try:
+        title = 'Чат'
+        chat_avatar = None
+        scope_actual_id = scope_id
+        if scope == 'personal':
+            # Экспорт вызывается из профиля человека, поэтому scope_id — это
+            # id собеседника. Ищем именно по паре пользователей: id чата может
+            # совпасть с id другого человека (например, системный чат id=7 и
+            # пользователь id=7) — иначе экспортировался бы чужой чат.
+            cur.execute('''
+                SELECT id, user1_id, user2_id FROM chats
+                WHERE (user1_id = %s AND user2_id = %s)
+                   OR (user2_id = %s AND user1_id = %s)
+                ORDER BY id LIMIT 1
+            ''', (user_id, scope_id, user_id, scope_id))
+            row = cur.fetchone()
+            if not row:
+                # Fallback: кто-то вызвал API с id самого чата.
+                cur.execute('''
+                    SELECT id, user1_id, user2_id FROM chats
+                    WHERE id = %s AND (user1_id = %s OR user2_id = %s)
+                ''', (scope_id, user_id, user_id))
+                row = cur.fetchone()
+            if not row:
+                return None
+            chat_id = row['id']
+            other_id = row['user2_id'] if row['user1_id'] == user_id else row['user1_id']
+            cur.execute('SELECT username, display_name, avatar FROM users WHERE id = %s', (other_id,))
+            u = cur.fetchone()
+            title = (dict(u).get('display_name') or dict(u).get('username') or 'Избранное') if u else 'Избранное'
+            chat_avatar = (dict(u).get('avatar') if u else None)
+            scope_actual_id = chat_id
+            msgs = get_messages(chat_id=chat_id, user_id=user_id, limit=limit)
+        elif scope == 'group':
+            if not is_group_member(scope_id, user_id):
+                return None
+            g = get_group_by_id(scope_id)
+            if not g:
+                return None
+            title = g.get('name') or 'Группа'
+            chat_avatar = g.get('avatar')
+            msgs = get_messages(group_id=scope_id, user_id=user_id, limit=limit)
+        elif scope == 'channel':
+            if not is_channel_subscriber(scope_id, user_id):
+                return None
+            ch = get_channel_by_id(scope_id)
+            if not ch:
+                return None
+            title = ch.get('name') or 'Канал'
+            chat_avatar = ch.get('avatar')
+            msgs = get_messages(channel_id=scope_id, user_id=user_id, limit=limit)
+        else:
+            return None
+
+        result = []
+        counts = {'messages': 0, 'photos': 0, 'videos': 0, 'files': 0}
+        for m in msgs:
+            m = dict(m)
+            kind = _export_media_kind(m)
+            if kind:
+                if not include.get(kind, True):
+                    continue
+            elif not include.get('messages', True):
+                continue
+            m['media_kind'] = kind
+            counts[kind or 'messages'] += 1
+            result.append(m)
+
+        return {
+            'type': scope,
+            'id': scope_actual_id,
+            'title': title,
+            'avatar': chat_avatar,
+            'messages': result,
+            'counts': counts,
+        }
+    finally:
+        conn.close()
+
+
 def export_user_data(user_id):
     """Полная выгрузка аккаунта в структуру, пригодную для json.dump."""
     conn = get_db()

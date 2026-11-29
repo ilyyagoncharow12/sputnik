@@ -1424,3 +1424,102 @@
             font-size: 14px;
             padding: 32px 16px;
         }
+
+        /* ===== √ÀŒ¡¿À‹Õ€… œŒ»— : —ŒŒ¡Ÿ≈Õ»ﬂ ===== */
+        .search-result-count {
+            display: inline-block;
+            margin-left: 6px;
+            padding: 1px 7px;
+            border-radius: 10px;
+            background: var(--bg-hover);
+            color: var(--text-secondary);
+            font-size: 11px;
+        }
+
+        .search-msg-group {
+            border-bottom: 1px solid var(--border-color);
+            padding-bottom: 6px;
+        }
+
+        .search-msg-group:last-of-type {
+            border-bottom: none;
+        }
+
+        .search-msg-group-title {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 8px 12px;
+            cursor: pointer;
+            background: var(--bg-tertiary);
+        }
+
+        .search-msg-group-title:hover {
+            background: var(--bg-hover);
+        }
+
+        .search-msg-group-title .search-result-avatar {
+            width: 34px;
+            height: 34px;
+            font-size: 15px;
+        }
+
+        .search-msg-arrow {
+            margin-left: auto;
+            color: var(--text-muted);
+            font-size: 12px;
+        }
+
+        .search-msg-item {
+            padding: 8px 12px 8px 22px;
+            align-items: flex-start;
+        }
+
+        .search-msg-item .search-result-name {
+            font-size: 13px;
+        }
+
+        .search-msg-item .search-result-type {
+            color: var(--text-secondary);
+            line-height: 1.45;
+            margin-top: 2px;
+            word-break: break-word;
+        }
+
+        .search-msg-date {
+            font-size: 10px;
+            color: var(--text-muted);
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+
+        .search-msg-you {
+            color: var(--primary-color);
+            font-weight: 500;
+            font-size: 11px;
+        }
+
+        .search-msg-extra {
+            display: none;
+        }
+
+        .search-msg-group.expanded .search-msg-extra {
+            display: flex;
+        }
+
+        .search-msg-more {
+            width: 100%;
+            border: none;
+            background: none;
+            color: var(--primary-color);
+            padding: 6px 14px;
+            font-size: 12px;
+            cursor: pointer;
+            text-align: left;
+        }
+
+        .search-result-note {
+            padding: 8px 16px;
+            font-size: 11px;
+            color: var(--text-muted);
+        }

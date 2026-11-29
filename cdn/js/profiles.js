@@ -373,9 +373,13 @@ function showUserMenu(userId) {
             `;
         }
 
-        // Меню «ЕЩЁ» в профиле: очистка чата и блокировка.
+        // Меню «ЕЩЁ» в профиле: экспорт, очистка чата и блокировка.
         items += `
             <div class="tg-action-divider"></div>
+            <button class="tg-action-item" onclick="openChatExportModal(${userId}, 'personal');">
+                <i class="fas fa-file-export"></i>
+                <span>Экспорт чата</span>
+            </button>
             <button class="tg-action-item danger" onclick="openClearChatDialog(${userId});">
                 <i class="fas fa-eraser"></i>
                 <span>Очистить чат</span>
@@ -393,6 +397,108 @@ function showUserMenu(userId) {
 
         showModal('Действия', `<div class="tg-action-menu">${items}</div>`);
     }).catch(err => console.error('Error loading user menu:', err));
+}
+
+// Экспорт истории чата: как в Telegram Web — выбор содержимого и формата.
+// HTML — читаемая история, PDF — печать браузером, JSON — данные.
+function openChatExportModal(targetId, type) {
+    const html = `
+        <div class="tg-modal-wrapper">
+            <div class="tg-modal-header">
+                <button class="close-btn" onclick="navBack()"><i class="fas fa-arrow-left"></i></button>
+                <div class="title">Экспорт чата</div>
+                <div style="width:24px;"></div>
+            </div>
+            <div class="tg-modal-body">
+                <div class="tg-section-title">ЧТО СОХРАНИТЬ</div>
+                <label style="display:flex;align-items:center;gap:10px;padding:9px 0;font-size:14px;color:var(--modal-fg);cursor:pointer;">
+                    <input type="checkbox" id="chatExportMessages" checked style="width:18px;height:18px;accent-color:var(--modal-accent);">
+                    Сообщения (текст)
+                </label>
+                <label style="display:flex;align-items:center;gap:10px;padding:9px 0;font-size:14px;color:var(--modal-fg);cursor:pointer;">
+                    <input type="checkbox" id="chatExportPhotos" checked style="width:18px;height:18px;accent-color:var(--modal-accent);">
+                    Фото
+                </label>
+                <label style="display:flex;align-items:center;gap:10px;padding:9px 0;font-size:14px;color:var(--modal-fg);cursor:pointer;">
+                    <input type="checkbox" id="chatExportVideos" checked style="width:18px;height:18px;accent-color:var(--modal-accent);">
+                    Видео
+                </label>
+                <label style="display:flex;align-items:center;gap:10px;padding:9px 0;font-size:14px;color:var(--modal-fg);cursor:pointer;">
+                    <input type="checkbox" id="chatExportFiles" checked style="width:18px;height:18px;accent-color:var(--modal-accent);">
+                    Файлы
+                </label>
+
+                <div class="tg-section-title" style="margin-top:18px;">ФОРМАТ</div>
+                <div style="display:flex;flex-direction:column;gap:10px;">
+                    <button class="tg-action-btn" onclick="runChatExport(${targetId}, '${type}', 'html', this)">
+                        <i class="fas fa-file-code"></i> HTML — история с оформлением
+                    </button>
+                    <button class="tg-action-btn" onclick="runChatExport(${targetId}, '${type}', 'pdf', this)">
+                        <i class="fas fa-file-pdf"></i> PDF — через окно печати
+                    </button>
+                    <button class="tg-action-btn" onclick="runChatExport(${targetId}, '${type}', 'json', this)">
+                        <i class="fas fa-file-archive"></i> JSON — структурированные данные
+                    </button>
+                </div>
+                <p style="font-size:12px;line-height:1.5;color:var(--modal-fg-muted);margin:16px 0 0;">
+                    Фото до 2 МБ встраиваются в HTML. Остальные вложения сохраняются ссылками.
+                    Для PDF выберите «Сохранить как PDF» в окне печати браузера.
+                </p>
+            </div>
+        </div>
+    `;
+    document.getElementById('tempModalBody').innerHTML = html;
+    openModal('tempModal');
+}
+
+function runChatExport(targetId, type, format, btn) {
+    const checked = (id) => !!document.getElementById(id)?.checked;
+    const include = {
+        messages: checked('chatExportMessages'),
+        photos: checked('chatExportPhotos'),
+        videos: checked('chatExportVideos'),
+        files: checked('chatExportFiles')
+    };
+    if (!include.messages && !include.photos && !include.videos && !include.files) {
+        if (typeof showToast === 'function') showToast('Выберите хотя бы один тип содержимого');
+        return;
+    }
+    if (btn) btn.disabled = true;
+
+    fetch('/api/export_chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: type, scope_id: targetId, format: format, include: include })
+    })
+        .then(async r => {
+            if (!r.ok) {
+                const d = await r.json().catch(() => ({}));
+                throw new Error(d.error || 'Ошибка экспорта');
+            }
+            const disposition = r.headers.get('Content-Disposition') || '';
+            const match = disposition.match(/filename="([^"]+)"/);
+            const filename = match ? match[1] : ('sputnik_chat.' + (format === 'json' ? 'json' : 'html'));
+            const blob = await r.blob();
+            const url = URL.createObjectURL(blob);
+            if (format === 'pdf') {
+                window.open(url, '_blank');
+                setTimeout(() => URL.revokeObjectURL(url), 60000);
+                if (typeof showToast === 'function') showToast('Выберите «Сохранить как PDF» в окне печати');
+            } else {
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = filename;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 30000);
+                if (typeof showToast === 'function') showToast('Сохранено: ' + filename);
+            }
+        })
+        .catch(e => {
+            if (typeof showToast === 'function') showToast(e.message || 'Ошибка экспорта');
+        })
+        .finally(() => { if (btn) btn.disabled = false; });
 }
 
 // Очистка личного чата из профиля: два варианта — только у меня и у обоих.

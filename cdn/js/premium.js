@@ -1,14 +1,13 @@
 /* =====================================================================
    PREMIUM.JS — Спутник v0.58.0
    Вкладка «Sputnik Premium» в меню-бургере: статус, промокод,
-   экспорт данных аккаунта в JSON, эмодзи-значок у ника.
+   бесплатный экспорт данных аккаунта в JSON, эмодзи-значок у ника.
    ===================================================================== */
 
 let premiumState = null;
 
 const PREMIUM_FEATURES = [
     { icon: 'fa-crown',  text: 'Значок Premium рядом с ником', key: 'badge' },
-    { icon: 'fa-file-export', text: 'Экспорт всех данных аккаунта в JSON', key: 'export' },
     { icon: 'fa-star',   text: 'Свои эмодзи-значки в профиле', key: 'emoji' },
     { icon: 'fa-shield-halved', text: 'Дополнительная защита данных', key: 'shield' },
 ];
@@ -242,6 +241,10 @@ async function openPremium() {
                     <i class="fas ${on ? 'fa-check' : 'fa-lock'}"></i>
                     <span>${f.text}</span>
                 </div>`).join('')}
+            <div class="premium-feature">
+                <i class="fas fa-check"></i>
+                <span>Экспорт чата (HTML/PDF/JSON) и данных — бесплатно</span>
+            </div>
         </div>`;
 
     const promo = `
@@ -255,15 +258,15 @@ async function openPremium() {
             Промокоды выдаёт администратор в панели управления
         </div>`;
 
-    const exportBlock = on ? `
+    const exportBlock = `
         <div style="margin-top:16px;">
             <button class="sticker-tool primary" style="width:100%;" onclick="premiumExport()">
-                <i class="fas fa-file-export"></i> Скачать все данные (JSON)
+                <i class="fas fa-file-export"></i> Скачать все данные (JSON) — бесплатно
             </button>
             <div style="font-size:11px;color:var(--text-muted);margin-top:6px;text-align:center;">
                 Сообщения, чаты, группы, каналы, контакты, избранное и стикеры
             </div>
-        </div>` : '';
+        </div>`;
 
     showModal('Sputnik Premium', `
         ${hero}
@@ -323,14 +326,14 @@ async function premiumChangeEmoji() {
 }
 
 async function premiumExport() {
-    if (!premiumActive()) { showToast('Только для Premium'); return; }
+    // Экспорт данных бесплатный с v0.64.38 — Premium для него не нужен.
     if (!confirm('Скачать файл со всеми данными аккаунта?')) return;
     try {
         const r = await fetch('/api/premium/export', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ pretty: true })
         });
-        if (r.status === 403) { showToast('Экспорт доступен только с Premium'); return; }
+        if (r.status === 403) { showToast('Экспорт временно недоступен'); return; }
         if (r.status === 401) { showToast('Сессия истекла — войдите заново'); return; }
         if (r.status === 429) {
             let d = {};

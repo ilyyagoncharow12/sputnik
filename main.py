@@ -6,6 +6,9 @@ import re
 import secrets
 import sys
 import time
+import base64
+import html as html_lib
+from urllib.parse import quote as url_quote
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify, send_file, send_from_directory, abort
@@ -75,7 +78,8 @@ from database import (
     end_video_call, get_active_video_call, get_video_call_participants,
     get_preloaded_avatars, get_deleted_avatar,
     block_user, unblock_user, is_user_blocked, get_blocked_users, get_user_profile, clear_chat, clear_chat_for_me, reply_to_story,
-    get_story_stats, get_story_by_id, search_messages_in_chat,create_call_room, update_call,create_folder,
+    get_story_stats, get_story_by_id, search_messages_in_chat, search_messages_global,
+    get_chat_export_data, create_call_room, update_call, create_folder,
     get_user_folders,
     update_folder_name,
     delete_folder,
@@ -1430,19 +1434,22 @@ def api_search_all():
         return jsonify({'error': 'Unauthorized'}), 401
 
     query = request.args.get('q', '')
-    if len(query) < 2:
-        return jsonify({'users': [], 'groups': [], 'channels': []})
+    if len(query.strip()) < 2:
+        return jsonify({'users': [], 'groups': [], 'channels': [], 'messages': []})
 
     users = search_users(query, session['user_id'])
     groups = search_groups(query, session['user_id'])
     channels = search_channels(query, session['user_id'])
+    # Глобальный поиск по сообщениям всех доступных чатов/групп/каналов.
+    messages = search_messages_global(session['user_id'], query.strip(), limit=120)
 
-    add_recent_search(session['user_id'], query)
+    add_recent_search(session['user_id'], query.strip())
 
     return jsonify({
         'users': [dict(u) for u in users],
         'groups': [dict(g) for g in groups],
-        'channels': [dict(c) for c in channels]
+        'channels': [dict(c) for c in channels],
+        'messages': messages
     })
 
 
@@ -1536,7 +1543,8 @@ def api_get_group(group_id):
         return jsonify({'error': 'Not a member'}), 403
 
     group = get_group_by_id(group_id)
-    messages = get_messages(group_id=group_id, user_id=session['user_id'])
+    messages = get_messages(group_id=group_id, user_id=session['user_id'],
+                            around_id=request.args.get('around_id', type=int))
     members = get_group_members(group_id)
     user_role = is_group_member(group_id, session['user_id'])
     # Итоговые права с учётом персональных перекрытий, а не только по роли —
@@ -1590,7 +1598,8 @@ def api_get_channel(channel_id):
         return jsonify({'error': 'Not subscribed'}), 403
 
     channel = get_channel_by_id(channel_id)
-    messages = get_messages(channel_id=channel_id, user_id=session['user_id'])
+    messages = get_messages(channel_id=channel_id, user_id=session['user_id'],
+                            around_id=request.args.get('around_id', type=int))
     subscribers = get_channel_subscribers(channel_id)
     admins = get_channel_admins_list(channel_id)
 
@@ -1634,7 +1643,8 @@ def api_get_chat(user_id):
         if user_id == current_user_id:
             my_user = get_user_by_id(current_user_id)
             chat_id = get_or_create_chat(current_user_id, current_user_id)
-            messages = get_messages(chat_id=chat_id, user_id=current_user_id)
+            messages = get_messages(chat_id=chat_id, user_id=current_user_id,
+                                    around_id=request.args.get('around_id', type=int))
 
             return jsonify({
                 'chat_id': chat_id,
@@ -1670,7 +1680,8 @@ def api_get_chat(user_id):
         if user_id != current_user_id:
             delivered_ids = mark_messages_delivered(chat_id, current_user_id, sender_id=user_id)
 
-        messages = get_messages(chat_id=chat_id, user_id=current_user_id)
+        messages = get_messages(chat_id=chat_id, user_id=current_user_id,
+                                around_id=request.args.get('around_id', type=int))
 
         # Сообщаем отправителю: доставлено (у него загорается вторая галочка)
         if delivered_ids:
@@ -2786,6 +2797,28 @@ def api_join_group(invite_link):
 
     add_group_member(group['id'], session['user_id'])
     return jsonify({'success': True, 'group_id': group['id']})
+
+
+@app.route('/api/join_group/id/<int:group_id>', methods=['GET', 'POST'])
+def join_group_by_id(group_id):
+    """Вступление в публичную группу из результатов поиска (по id).
+
+    Раньше поиск отдавал кнопку со ссылкой-приглашением, но search_groups()
+    сознательно её не отдаёт — из-за этого кнопка была нерабочей. Приватные
+    группы по id не открываем: для них нужна ссылка-приглашение.
+    """
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    group = get_group_by_id(group_id)
+    if not group:
+        return jsonify({'success': False, 'error': 'Группа не найдена'}), 404
+    if not group.get('is_public'):
+        return jsonify({'success': False,
+                        'error': 'Это приватная группа — нужна ссылка-приглашение'}), 403
+    if is_group_banned(group_id, session['user_id']):
+        return jsonify({'success': False, 'error': 'Вы забанены в этой группе'}), 403
+    add_group_member(group_id, session['user_id'])
+    return jsonify({'success': True, 'group_id': group_id})
 
 
 @app.route('/api/leave_group/<int:group_id>', methods=['POST'])
@@ -6572,15 +6605,200 @@ def api_premium_emoji():
     return jsonify({'success': True, 'premium': get_user_premium(session['user_id'])})
 
 
+# ---------------------- ЭКСПОРТ ЧАТА (HTML / PDF / JSON) ----------------------
+
+_EXPORT_CSS = '''
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px 12px 48px; background: #e5e5ea; color: #1c1c1e;
+       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
+.wrap { max-width: 900px; margin: 0 auto; }
+.export-head { background: #fff; border-radius: 14px; padding: 18px 20px; margin-bottom: 18px;
+               box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+.export-head h1 { margin: 0 0 8px; font-size: 20px; }
+.export-head .sub { color: #6d6d72; font-size: 13px; line-height: 1.6; }
+.day { text-align: center; margin: 20px 0 12px; }
+.day span { background: rgba(0,0,0,.10); color: #fff; border-radius: 10px;
+            padding: 3px 10px; font-size: 12px; }
+.msg { margin: 8px 0 14px; display: flex; flex-direction: column; align-items: flex-start; }
+.msg.mine { align-items: flex-end; }
+.bubble { max-width: 78%; background: #fff; border-radius: 14px; padding: 9px 13px;
+          box-shadow: 0 1px 2px rgba(0,0,0,.07); line-height: 1.5; font-size: 14px;
+          overflow-wrap: anywhere; white-space: normal; }
+.msg.mine .bubble { background: #d7e9ff; }
+.meta { color: #7a7a80; font-size: 11px; margin: 0 8px 4px; }
+.meta b { color: #3c6fa8; }
+.media { margin-top: 8px; }
+.media img { display: block; max-width: 100%; max-height: 380px; border-radius: 10px; }
+.media video { display: block; max-width: 100%; max-height: 380px; border-radius: 10px; }
+.file-link { display: inline-flex; align-items: center; gap: 6px; padding: 8px 10px;
+             background: #f2f2f7; border-radius: 9px; color: #0b64c8; text-decoration: none; }
+a { color: #0b64c8; }
+@media print {
+  body { background: #fff; padding: 0; }
+  .export-head, .bubble, .msg { box-shadow: none; }
+  .bubble { border: 1px solid #d5d5da; }
+  .msg { break-inside: avoid; page-break-inside: avoid; }
+  img, video { max-height: 320px; }
+}
+'''
+
+
+def _export_src(file_path, original_name='', base_url='', download=False):
+    """URL или data-URI для вложения экспорта (только внутри static/)."""
+    clean = (file_path or '').replace('--', '/').lstrip('/')
+    if not clean:
+        return ''
+    if download:
+        url = (base_url or '') + '/api/download_file/' + url_quote(clean, safe='/')
+        if original_name:
+            url += '?name=' + url_quote(str(original_name))
+        return url
+
+    full = _resolve_media_path(clean)
+    ext = os.path.splitext(clean)[1].lower()
+    if full and ext in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'):
+        try:
+            if os.path.getsize(full) <= 2_000_000:
+                with open(full, 'rb') as fh:
+                    raw = base64.b64encode(fh.read()).decode('ascii')
+                mime = mimetypes.guess_type(full)[0] or 'image/jpeg'
+                return 'data:' + mime + ';base64,' + raw
+        except OSError:
+            pass
+    return (base_url or '') + '/' + url_quote(clean, safe='/')
+
+
+def _render_chat_export(data, viewer_id, print_mode=False, base_url=''):
+    esc = lambda v: html_lib.escape(str(v if v is not None else ''), quote=True)
+    counts = data.get('counts') or {}
+    names = {'messages': 'Сообщения', 'photos': 'Фото', 'videos': 'Видео', 'files': 'Файлы'}
+    summary = ' · '.join(names[k] + ': ' + str(counts.get(k, 0))
+                         for k in ('messages', 'photos', 'videos', 'files'))
+    parts = [
+        '<!doctype html><html lang="ru"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        '<title>Экспорт чата — ' + esc(data.get('title')) + '</title>',
+        '<style>' + _EXPORT_CSS + '</style></head><body><div class="wrap">',
+        '<div class="export-head"><h1>' + esc(data.get('title')) + '</h1>',
+        '<div class="sub">' + esc(summary) + '<br>Экспорт из Спутника · ' +
+        esc(datetime.now().strftime('%d.%m.%Y %H:%M')) + '</div></div>',
+    ]
+
+    last_day = None
+    for m in data.get('messages', []):
+        day = str(m.get('created_at') or '')[:10]
+        if day != last_day:
+            last_day = day
+            try:
+                pretty_day = datetime.fromisoformat(str(m.get('created_at'))[:19]).strftime('%d.%m.%Y')
+            except (ValueError, TypeError):
+                pretty_day = day or 'Без даты'
+            parts.append('<div class="day"><span>' + esc(pretty_day) + '</span></div>')
+
+        mine = str(m.get('sender_id')) == str(viewer_id)
+        if m.get('sender_is_banned') or m.get('is_banned'):
+            author = 'Удалённый аккаунт'
+        elif mine:
+            author = 'Вы'
+        else:
+            author = m.get('display_name') or m.get('username') or 'Пользователь'
+        when = str(m.get('created_at') or '')[:16].replace('T', ' ')
+        parts.append('<div class="msg' + (' mine' if mine else '') + '">')
+        parts.append('<div class="meta"><b>' + esc(author) + '</b> · ' + esc(when) + '</div>')
+
+        text = m.get('content') or ''
+        parts.append('<div class="bubble">')
+        if text:
+            parts.append(esc(text).replace('\n', '<br>'))
+        if m.get('edited_at'):
+            parts.append('<div class="sub" style="color:#8a8a90;font-size:11px;">изменено</div>')
+
+        kind = m.get('media_kind')
+        name = m.get('file_name') or 'Вложение'
+        if kind == 'photos':
+            src = _export_src(m.get('file_path'), base_url=base_url)
+            if src:
+                parts.append('<div class="media"><a href="' + esc(src) + '" target="_blank" rel="noopener">' +
+                             '<img src="' + esc(src) + '" alt="' + esc(name) + '"></a></div>')
+        elif kind == 'videos':
+            src = _export_src(m.get('file_path'), base_url=base_url)
+            if src:
+                parts.append('<div class="media"><video controls preload="none" src="' + esc(src) + '"></video>' +
+                             '<a class="file-link" href="' + esc(src) + '">⬇ ' + esc(name) + '</a></div>')
+        elif kind == 'files':
+            src = _export_src(m.get('file_path'), name, base_url=base_url, download=True)
+            size = m.get('file_size')
+            size_text = (' · ' + str(round(int(size) / 1024)) + ' КБ') if size else ''
+            parts.append('<div class="media"><a class="file-link" href="' + esc(src) + '">📎 ' +
+                         esc(name) + esc(size_text) + '</a></div>')
+        parts.append('</div></div>')
+
+    parts.append('</div>')
+    if print_mode:
+        parts.append('<script>window.addEventListener("load",function(){setTimeout(function(){window.print();},500);});</script>')
+    parts.append('</body></html>')
+    return ''.join(parts)
+
+
+@app.route('/api/export_chat', methods=['POST'])
+@rate_limit(limit=20, window=300)
+def api_export_chat():
+    """Бесплатный экспорт истории чата/группы/канала в HTML, PDF или JSON."""
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    data = request.get_json(silent=True) or {}
+    scope = str(data.get('scope') or 'personal').strip()
+    scope_id = data.get('scope_id', data.get('chat_id'))
+    fmt = str(data.get('format') or 'html').strip().lower()
+    if fmt not in ('html', 'pdf', 'json'):
+        return jsonify({'success': False, 'error': 'Неизвестный формат'}), 400
+
+    raw_include = data.get('include') or {}
+    include = {k: bool(raw_include.get(k, True)) for k in ('messages', 'photos', 'videos', 'files')}
+    if not any(include.values()):
+        return jsonify({'success': False, 'error': 'Выберите хотя бы один тип содержимого'}), 400
+
+    payload = get_chat_export_data(session['user_id'], scope, scope_id, include=include)
+    if not payload:
+        return jsonify({'success': False, 'error': 'Чат не найден или нет доступа'}), 404
+
+    safe_name = 'chat_%s_%s' % (scope, payload['id'])
+    if fmt == 'json':
+        body = json.dumps({
+            'format': 'sputnik-chat-export', 'version': 1,
+            'exported_at': datetime.now().isoformat(timespec='seconds'),
+            'chat': {'type': scope, 'id': payload['id'], 'title': payload['title']},
+            'filters': include, 'counts': payload['counts'],
+            'messages': [{
+                'id': m.get('id'), 'sender_id': m.get('sender_id'),
+                'author': m.get('display_name') or m.get('username') or 'Пользователь',
+                'content': m.get('content'), 'created_at': str(m.get('created_at')),
+                'edited_at': str(m.get('edited_at')) if m.get('edited_at') else None,
+                'media_kind': m.get('media_kind'),
+                'file': ({'name': m.get('file_name'), 'path': m.get('file_path'),
+                          'type': m.get('file_type'), 'size': m.get('file_size')}
+                         if m.get('file_path') else None),
+                'reply_to_id': m.get('reply_to_id'),
+            } for m in payload['messages']],
+        }, ensure_ascii=False, indent=2, default=str)
+        return app.response_class(
+            body, mimetype='application/json',
+            headers={'Content-Disposition': 'attachment; filename="sputnik_%s.json"' % safe_name})
+
+    rendered = _render_chat_export(payload, session['user_id'],
+                                   print_mode=(fmt == 'pdf'), base_url=request.host_url.rstrip('/'))
+    disposition = ('inline' if fmt == 'pdf' else 'attachment') + '; filename="sputnik_%s.html"' % safe_name
+    return app.response_class(rendered, mimetype='text/html',
+                              headers={'Content-Disposition': disposition})
+
+
 @app.route('/api/premium/export', methods=['POST'])
 @rate_limit(limit=20, window=300)
 def api_premium_export():
-    """Экспорт данных аккаунта в JSON (только для Premium)."""
+    """Экспорт данных аккаунта в JSON (бесплатно с v0.64.38)."""
     if 'user_id' not in session:
         return jsonify({'error': 'Unauthorized'}), 401
-    if not is_premium_active(session['user_id']):
-        return jsonify({'success': False,
-                        'error': 'Экспорт данных доступен только с Sputnik Premium'}), 403
 
     data = request.get_json(silent=True) or {}
     pretty = bool(data.get('pretty', True))
