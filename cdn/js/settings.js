@@ -437,7 +437,20 @@ function openSessions() {
                 return;
             }
 
-            let html = '<div style="padding:0;">';
+            let html = `<div style="padding:0;">
+                <div style="display:flex;align-items:center;gap:14px;padding:4px 0 16px;border-bottom:1px solid var(--border-color);margin-bottom:8px;">
+                    <div style="width:40px;height:40px;border-radius:10px;background:var(--bg-hover,#2c2c2e);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:18px;color:var(--text-secondary);">
+                        <i class="fas fa-qrcode"></i>
+                    </div>
+                    <div style="flex:1;min-width:0;">
+                        <div style="font-weight:600;font-size:15px;color:var(--text-primary);">Подключить устройство</div>
+                        <div style="font-size:12.5px;color:var(--text-muted);">Вход на другом устройстве по QR-коду</div>
+                    </div>
+                    <button onclick="openConnectDevice()" style="padding:8px 14px;border-radius:10px;border:none;background:var(--primary-gradient,linear-gradient(135deg,#667eea,#764ba2));color:#fff;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer;">
+                        Открыть
+                    </button>
+                </div>
+            `;
 
             sessions.forEach((s, i) => {
                 const device = s.device || 'Неизвестное устройство';
@@ -516,6 +529,235 @@ function terminateAllSessions() {
         else showToast('❌ Ошибка');
     });
 }
+
+// ===== ПОДКЛЮЧЕНИЕ УСТРОЙСТВА ПО QR =====
+const qrScanner = { stream: null, timer: null, detector: null };
+
+function openConnectDevice() {
+    const canCamera = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+    const canDecode = 'BarcodeDetector' in window || typeof jsQR === 'function';
+    showModal('Подключить устройство', `
+        <div style="text-align:left;">
+            <div style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:14px;">
+                На устройстве, где вы хотите войти, откройте страницу входа и выберите вкладку
+                <b>«QR»</b>. Затем наведите камеру на код — или вставьте код вручную.
+            </div>
+            <div id="qrScanArea">
+                ${canCamera && canDecode ? `
+                    <button class="tg-action-btn" style="background:var(--modal-accent);color:#fff;width:100%;" onclick="startQrScanner()">
+                        <i class="fas fa-camera"></i> Включить камеру
+                    </button>
+                    <video id="qrVideo" autoplay playsinline muted
+                           style="display:none;width:100%;max-height:300px;border-radius:14px;background:#000;margin-top:12px;object-fit:cover;"></video>
+                ` : `
+                    <div style="font-size:12.5px;color:var(--text-muted);line-height:1.5;margin-bottom:10px;">
+                        Камера в этом браузере недоступна — загрузите скриншот QR-кода или вставьте код ниже.
+                    </div>
+                `}
+                <input id="qrImageInput" type="file" accept="image/*" style="display:none" onchange="scanQrImage(this)">
+                <button class="tg-action-btn" style="background:var(--modal-btn-bg);color:var(--modal-fg);width:100%;margin-top:10px;"
+                        onclick="document.getElementById('qrImageInput').click()">
+                    <i class="fas fa-image"></i> Сканировать из изображения
+                </button>
+                <div style="display:flex;gap:8px;margin-top:12px;">
+                    <input id="qrManualInput" class="tg-input" style="flex:1;margin:0;" placeholder="Код из QR-ссылки">
+                    <button class="tg-action-btn" style="background:var(--modal-btn-bg);color:var(--modal-fg);" onclick="submitManualQr()">
+                        Далее
+                    </button>
+                </div>
+                <canvas id="qrCanvas" style="display:none;"></canvas>
+                <div id="qrScanStatus" style="font-size:12.5px;color:var(--text-muted);margin-top:10px;min-height:18px;"></div>
+            </div>
+        </div>
+    `);
+}
+
+function qrScanStatus(text, isError) {
+    const el = document.getElementById('qrScanStatus');
+    if (!el) return;
+    el.textContent = text || '';
+    el.style.color = isError ? '#ff6b61' : 'var(--text-muted)';
+}
+
+function stopQrScanner() {
+    if (qrScanner.timer) clearInterval(qrScanner.timer);
+    qrScanner.timer = null;
+    if (qrScanner.stream) {
+        qrScanner.stream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
+    }
+    qrScanner.stream = null;
+    qrScanner.detector = null;
+}
+
+function qrDecodeFrame(video) {
+    // Сначала встроенный BarcodeDetector, иначе локальный jsQR по кадру.
+    if (qrScanner.detector) {
+        return qrScanner.detector.detect(video)
+            .then(codes => (codes && codes.length ? codes[0].rawValue : ''))
+            .catch(() => '');
+    }
+    if (typeof jsQR !== 'function') return Promise.resolve('');
+    const canvas = document.getElementById('qrCanvas');
+    const w = video.videoWidth, h = video.videoHeight;
+    if (!canvas || !w || !h) return Promise.resolve('');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, w, h);
+    const img = ctx.getImageData(0, 0, w, h);
+    const res = jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' });
+    return Promise.resolve(res && res.data ? res.data : '');
+}
+
+async function startQrScanner() {
+    stopQrScanner();
+    qrScanStatus('Запрашиваем доступ к камере…');
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'environment' }, audio: false
+        });
+        qrScanner.stream = stream;
+        const video = document.getElementById('qrVideo');
+        if (!video) { stopQrScanner(); return; }
+        video.srcObject = stream;
+        video.style.display = 'block';
+        await video.play();
+        if ('BarcodeDetector' in window) {
+            try { qrScanner.detector = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) {}
+        }
+        qrScanStatus('Наведите камеру на QR-код на экране входа…');
+        qrScanner.timer = setInterval(() => {
+            if (!qrScanner.stream) return;
+            qrDecodeFrame(video).then(text => {
+                if (text && qrScanner.stream) handleScannedQr(text);
+            });
+        }, 450);
+    } catch (e) {
+        stopQrScanner();
+        qrScanStatus('Нет доступа к камере (нужен HTTPS и разрешение браузера). Загрузите изображение QR или вставьте код вручную.', true);
+    }
+}
+
+function scanQrImage(input) {
+    const file = input && input.files && input.files[0];
+    if (input) input.value = '';
+    if (!file) return;
+    if (typeof jsQR !== 'function') { qrScanStatus('Декодер QR не загрузился', true); return; }
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+        URL.revokeObjectURL(url);
+        const canvas = document.getElementById('qrCanvas');
+        if (!canvas) return;
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0);
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const res = jsQR(data.data, data.width, data.height);
+        if (res && res.data) handleScannedQr(res.data);
+        else qrScanStatus('На изображении не найден QR-код', true);
+    };
+    img.onerror = () => {
+        URL.revokeObjectURL(url);
+        qrScanStatus('Не удалось открыть изображение', true);
+    };
+    img.src = url;
+}
+
+function parseQrToken(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return '';
+    try {
+        const url = new URL(raw);
+        const t = url.searchParams.get('qr');
+        if (t) return t;
+    } catch (e) {}
+    return /^[A-Za-z0-9_-]{20,}$/.test(raw) ? raw : '';
+}
+
+function submitManualQr() {
+    const v = document.getElementById('qrManualInput')?.value || '';
+    handleScannedQr(v);
+}
+
+function handleScannedQr(text) {
+    const token = parseQrToken(text);
+    if (!token) {
+        qrScanStatus('Это не QR-код для входа в Спутник.', true);
+        return;
+    }
+    stopQrScanner();
+    fetch('/api/qr_login/info/' + encodeURIComponent(token))
+        .then(r => r.json())
+        .then(d => {
+            if (!d.success) { qrScanStatus(d.error || 'QR-код недействителен', true); return; }
+            const area = document.getElementById('qrScanArea');
+            if (!area) return;
+            area.innerHTML = `
+                <div style="padding:14px;border-radius:14px;background:var(--modal-btn-bg);">
+                    <div style="font-size:15px;font-weight:600;margin-bottom:6px;">Войти на другом устройстве?</div>
+                    <div style="font-size:13px;color:var(--text-secondary);line-height:1.6;">
+                        Устройство: <b>${escapeHtml(d.device || 'Неизвестно')}</b><br>
+                        IP: ${escapeHtml(d.ip || '—')}
+                    </div>
+                    <div style="font-size:12px;color:var(--text-muted);margin-top:8px;">
+                        Подтверждайте, только если это действительно вы пытаетесь войти.
+                    </div>
+                </div>
+                <div style="display:flex;gap:10px;margin-top:14px;">
+                    <button class="tg-action-btn" style="flex:1;background:var(--modal-accent);color:#fff;"
+                            onclick="approveQrLogin('${escapeAttrValue(token)}')">
+                        <i class="fas fa-check"></i> Подтвердить
+                    </button>
+                    <button class="tg-action-btn" style="flex:1;background:var(--modal-btn-bg);color:var(--modal-fg-muted);"
+                            onclick="rejectQrAndClose('${escapeAttrValue(token)}')">
+                        Отмена
+                    </button>
+                </div>`;
+        })
+        .catch(() => qrScanStatus('Ошибка соединения с сервером', true));
+}
+
+function approveQrLogin(token) {
+    fetch('/api/qr_login/approve', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: token })
+    })
+    .then(r => r.json())
+    .then(d => {
+        if (d.success) {
+            showToast('✅ Устройство подключено');
+            closeModal('tempModal');
+        } else {
+            qrScanStatus(d.error || 'Не удалось подтвердить вход', true);
+        }
+    })
+    .catch(() => qrScanStatus('Ошибка соединения с сервером', true));
+}
+
+function rejectQrAndClose(token) {
+    fetch('/api/qr_login/reject', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: token })
+    }).catch(() => {});
+    stopQrScanner();
+    closeModal('tempModal');
+}
+
+// Камеру обязательно выключаем при уходе с экрана
+(function () {
+    ['closeModal', 'navBack'].forEach(name => {
+        const orig = window[name];
+        if (typeof orig !== 'function' || orig.__qrStop) return;
+        const wrapped = function () {
+            if (typeof stopQrScanner === 'function') stopQrScanner();
+            return orig.apply(this, arguments);
+        };
+        wrapped.__qrStop = true;
+        window[name] = wrapped;
+    });
+})();
 
 // ===== ЗАГРУЗКА ОБОЕВ =====
 function uploadWallpaper(input) {

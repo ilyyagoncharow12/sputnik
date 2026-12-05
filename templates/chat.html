@@ -113,6 +113,9 @@
                 <i class="fas fa-bars"></i>
             </button>
             <h2>Спутник</h2>
+            <button class="sidebar-readall-btn" onclick="markAllRead()" title="Прочитать всё">
+                <i class="fas fa-check-double"></i>
+            </button>
         </div>
 
         <div class="chat-tabs" id="chatTabs">
@@ -137,6 +140,14 @@
             <i class="fas fa-search"></i>
             <input type="text" id="globalSearch" placeholder="Поиск людей, групп и сообщений..." oninput="searchAll()" onfocus="showRecentSearches()">
             <div id="searchResults" class="search-results"></div>
+        </div>
+
+        <div class="archive-bar" id="archiveBar" onclick="toggleArchiveView()">
+            <div class="archive-bar-icon"><i class="fas fa-archive"></i></div>
+            <div class="archive-bar-title">Архив</div>
+            <span class="archive-bar-count" id="archiveBarCount"></span>
+            <span class="archive-bar-unread" id="archiveBarUnread" style="display:none;"></span>
+            <i class="fas fa-chevron-right archive-bar-chevron"></i>
         </div>
 
         <div class="chats-list" id="chatsList"></div>
@@ -496,7 +507,7 @@
         <div class="account-item active" data-user-id="{{ user['id'] }}" data-unread="{{ unread.get(user['id'] | string, 0) }}">
             <div class="account-avatar" style="background: var(--primary-gradient);">
                 {% if user['avatar'] %}
-                <img src="/static/{{ user['avatar'] }}" alt="" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
+                <img src="/{{ user['avatar'] or 'static/avatar-swg/avatar1.jpg' }}" alt="" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
                 {% endif %}
                 <span style="display: {% if user['avatar'] %}none{% else %}{% endif %};">{{ user['display_name'][0].upper() if user['display_name'] else user['username'][0].upper() }}</span>
                 <span class="account-badge" style="display: none;"></span>
@@ -708,6 +719,8 @@
 <script src="/cdn/js/discover.js"></script>
 <script src="/cdn/js/stories.js"></script>
 <script src="/cdn/js/profiles.js"></script>
+<!-- QR-декодер для «Подключить устройство» (если браузер не умеет BarcodeDetector) -->
+<script src="/cdn/js/jsqr.js"></script>
 <script src="/cdn/js/settings.js"></script>
 <script src="/cdn/js/push.js"></script>
 <script src="/cdn/js/community.js"></script>

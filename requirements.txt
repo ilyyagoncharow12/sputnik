@@ -8,5 +8,7 @@ Pillow==10.1.0
 bcrypt==5.0.0
 # JWT-сессии (jwt_session.py): подписанный токен в HttpOnly-cookie
 PyJWT==2.8.0
+# QR-коды для входа по QR (генерация SVG на сервере, чистый Python)
+qrcode==8.2
 # Web Push: отправка push-уведомлений (тянет py-vapid, http-ece, requests, cryptography)
 pywebpush==2.5.0

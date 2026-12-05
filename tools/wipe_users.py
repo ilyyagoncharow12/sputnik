@@ -1,6 +1,12 @@
 """Разовая чистка БД: удалить всех пользователей, кроме системных.
 
-Запуск:  python tools/wipe_users.py [--dry-run]
+Запуск:  python tools/wipe_users.py [--dry-run] [--keep-files]
+
+По умолчанию вместе с аккаунтами удаляются их медиафайлы из
+static/uploads (аватар, баннер, обои, фото/видео/файлы сообщений,
+истории, стикеры, музыка). Файл удаляется, только если после чистки БД
+на него больше никто не ссылается (пересланные сообщения не пострадают).
+--keep-files оставляет файлы на диске.
 
 Защищённые (их не трогаем НИКОГДА):
   - все аккаунты с is_system = 1 (системный чат @sputnik);
@@ -52,7 +58,102 @@ def protected_ids(conn):
     return ids
 
 
-def main(dry=False):
+# ---------- ОЧИСТКА МЕДИАФАЙЛОВ ----------
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+UPLOADS = os.path.join(ROOT, 'static', 'uploads')
+
+# (таблица, колонка-владелец, колонка с путём)
+FILE_SOURCES = (
+    ('users', 'id', 'avatar'),
+    ('users', 'id', 'banner_image'),
+    ('users', 'id', 'wallpaper_image'),
+    ('messages', 'sender_id', 'file_path'),
+    ('stories', 'user_id', 'file_path'),
+    ('stories', 'user_id', 'music'),
+    ('stickers', 'user_id', 'file_path'),
+    ('favorites', 'user_id', 'file_path'),
+    ('user_playlist', 'user_id', 'file_path'),
+    ('scheduled_messages', 'sender_id', 'file_path'),
+    ('groups', 'owner_id', 'avatar'),
+    ('channels', 'owner_id', 'avatar'),
+)
+
+
+def _columns(cur, table):
+    try:
+        return {r[1] for r in cur.execute('PRAGMA table_info(%s)' % table)}
+    except sqlite3.Error:
+        return set()
+
+
+def collect_file_paths(cur, user_ids=None):
+    """Пути к файлам из БД. user_ids=None — вообще все ссылки в базе."""
+    found = set()
+    for table, user_col, path_col in FILE_SOURCES:
+        cols = _columns(cur, table)
+        if not cols or path_col not in cols or user_col not in cols:
+            continue
+        sql = 'SELECT %s FROM %s WHERE %s IS NOT NULL AND %s != \'\'' % (
+            path_col, table, path_col, path_col)
+        params = ()
+        if user_ids is not None:
+            marks = ','.join('?' * len(user_ids))
+            sql += ' AND %s IN (%s)' % (user_col, marks)
+            params = tuple(user_ids)
+        for row in cur.execute(sql, params):
+            if row[0]:
+                found.add(str(row[0]))
+    return found
+
+
+def resolve_upload_path(value):
+    """Путь из БД -> абсолютный путь внутри static/uploads (или None)."""
+    v = str(value or '').strip().replace('\\', '/').lstrip('/')
+    if not v:
+        return None
+    if v.startswith('static/'):
+        full = os.path.join(ROOT, *v.split('/'))
+    elif v.startswith('uploads/'):
+        full = os.path.join(ROOT, 'static', *v.split('/'))
+    else:
+        full = os.path.join(UPLOADS, *v.split('/'))
+    full = os.path.normpath(full)
+    if not full.startswith(os.path.normpath(UPLOADS) + os.sep):
+        return None
+    return full
+
+
+def remove_unreferenced_files(candidates, still_referenced, dry=False):
+    """Удаляет файлы-кандидаты, на которые больше никто не ссылается."""
+    doomed = []
+    for path in sorted(set(candidates) - set(still_referenced)):
+        full = resolve_upload_path(path)
+        if full and os.path.isfile(full):
+            doomed.append(full)
+    if dry:
+        print('Будет удалено медиафайлов: %d' % len(doomed))
+        return 0
+    removed = 0
+    for full in doomed:
+        try:
+            os.remove(full)
+            removed += 1
+        except OSError as e:
+            print('  не удалось удалить %s: %s' % (full, e))
+    # пустые каталоги после чистки
+    for root_dir, dirs, files in os.walk(UPLOADS, topdown=False):
+        if root_dir == UPLOADS:
+            continue
+        if not dirs and not files:
+            try:
+                os.rmdir(root_dir)
+            except OSError:
+                pass
+    print('Удалено медиафайлов: %d' % removed)
+    return removed
+
+
+def main(dry=False, keep_files=False):
     conn = sqlite3.connect(DB)
     conn.execute('PRAGMA foreign_keys = OFF')
     cur = conn.cursor()
@@ -91,6 +192,14 @@ def main(dry=False):
     for t, col, n in plan:
         print('  %-24s %-22s %d' % (t, col, n))
 
+    # Файлы, принадлежащие удаляемым аккаунтам (собираем ДО удаления строк)
+    candidates = set() if keep_files else collect_file_paths(cur, doomed)
+
+    if dry and not keep_files:
+        existing = [p for p in candidates
+                    if resolve_upload_path(p) and os.path.isfile(resolve_upload_path(p))]
+        print('Потенциально медиафайлов к удалению: %d (общие с другими аккаунтами останутся)' % len(existing))
+
     if dry:
         print('\nЭто был --dry-run, ничего не удалено.')
         conn.close()
@@ -107,6 +216,12 @@ def main(dry=False):
                 "WHERE name = 'users'")
 
     conn.commit()
+
+    # После удаления записей чистим файлы, на которые больше никто не ссылается
+    if not keep_files:
+        still_referenced = collect_file_paths(cur)
+        remove_unreferenced_files(candidates, still_referenced)
+
     left = list(cur.execute('SELECT id, username, is_system FROM users ORDER BY id'))
     print('\nОсталось в users:', left)
     for t in sorted(tables):
@@ -121,4 +236,4 @@ def main(dry=False):
 
 
 if __name__ == '__main__':
-    main(dry='--dry-run' in sys.argv)
+    main(dry='--dry-run' in sys.argv, keep_files='--keep-files' in sys.argv)

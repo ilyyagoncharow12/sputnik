@@ -72,6 +72,8 @@ def purge_user(uid):
                 pass
     for sql in ('DELETE FROM messages WHERE sender_id = %s' % uid,
                 'DELETE FROM user_sessions WHERE user_id = %s' % uid,
+                'DELETE FROM qr_login_sessions WHERE user_id = %s' % uid,
+                'DELETE FROM archived_chats WHERE user_id = %s' % uid,
                 'DELETE FROM contacts WHERE user_id = %s OR contact_id = %s' % (uid, uid),
                 'DELETE FROM blocked_users WHERE user_id = %s OR blocked_user_id = %s' % (uid, uid),
                 'DELETE FROM chat_folders WHERE user_id = %s' % uid,
@@ -194,7 +196,8 @@ check('после сброса счётчик обнулён', main.auth_lock_re
 c, tok = csrf_client()
 r = c.post('/auth', data={'action': 'login', 'phone': PHONE, 'password': PASSWORD, 'remember': 'on'},
            headers={'X-CSRF-Token': tok})
-check('после сброса верный пароль входит (302)', r.status_code == 302, r.status_code)
+check('после сброса верный пароль проходит (2FA-этап)',
+      r.status_code == 200 and (r.get_json() or {}).get('twofa_required'), r.status_code)
 
 # успех очищает счётчик: 2 неудачи + верный вход
 main.clear_auth_failures(login_key)
@@ -205,7 +208,8 @@ for i in range(2):
 c, tok = csrf_client()
 r = c.post('/auth', data={'action': 'login', 'phone': PHONE, 'password': PASSWORD},
            headers={'X-CSRF-Token': tok})
-check('верный пароль после 2 неудач входит (302)', r.status_code == 302, r.status_code)
+check('верный пароль после 2 неудач проходит (2FA-этап)',
+      r.status_code == 200 and (r.get_json() or {}).get('twofa_required'), r.status_code)
 check('успешный вход очистил счётчик неудач', main.auth_lock_remaining(login_key) == 0)
 
 
@@ -214,20 +218,28 @@ print('\n[3] Перебор облачного пароля')
 db.set_cloud_password(uid, 'cloud1234')
 twofa_key = main.auth_failure_key('2fa', PHONE)
 main.clear_auth_failures(twofa_key)
+
+# Без challenge (первого фактора) облачный пароль больше не принимается
+c, tok = csrf_client()
+r = c.post('/api/2fa/verify', json={'phone': PHONE, 'password': 'cloud1234'},
+           headers={'X-CSRF-Token': tok})
+check('без challenge 2FA отклонена', r.status_code == 400, r.status_code)
+
+challenge = main.create_twofa_challenge(uid, PHONE)
 last = None
 for i in range(5):
     c, tok = csrf_client()
-    r = c.post('/api/2fa/verify', json={'phone': PHONE, 'password': 'bad%d' % i},
+    r = c.post('/api/2fa/verify', json={'challenge': challenge, 'password': 'bad%d' % i},
                headers={'X-CSRF-Token': tok})
     last = r.status_code
 check('5 неверных облачных паролей → 401', last == 401, last)
 c, tok = csrf_client()
-r = c.post('/api/2fa/verify', json={'phone': PHONE, 'password': 'cloud1234'},
+r = c.post('/api/2fa/verify', json={'challenge': challenge, 'password': 'cloud1234'},
            headers={'X-CSRF-Token': tok}, environ_base={'REMOTE_ADDR': '10.9.9.11'})
 check('верный облачный пароль при блокировке → 429', r.status_code == 429, r.status_code)
 main.clear_auth_failures(twofa_key)
 c, tok = csrf_client()
-r = c.post('/api/2fa/verify', json={'phone': PHONE, 'password': 'cloud1234'},
+r = c.post('/api/2fa/verify', json={'challenge': challenge, 'password': 'cloud1234'},
            headers={'X-CSRF-Token': tok})
 check('после сброса облачный пароль принят', r.get_json().get('success') is True)
 

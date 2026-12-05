@@ -243,8 +243,14 @@ async function disablePasscode() {
 /* =====================================================================
    2. ДВУХЭТАПНАЯ ПРОВЕРКА (облачный пароль)
    ===================================================================== */
+const twofaWizard = {
+    enabled: false, mode: 'view', step: 1,
+    current: '', pw: '', pw2: '', hint: '', email: '',
+    savedHint: '', savedEmail: ''
+};
+
 function openTwoFASettings() {
-    showModal('Двухэтапная проверка', `
+    showModal('Двухфакторный пароль', `
         <div id="twofaBox" style="text-align:center;padding:10px 0;">
             <div class="emoji-empty">Загрузка…</div>
         </div>
@@ -260,69 +266,176 @@ async function loadTwoFA() {
         const r = await fetch('/api/2fa/status');
         d = await r.json();
     } catch (e) {}
+    twofaWizard.enabled = !!d.enabled;
+    twofaWizard.savedHint = d.hint || '';
+    twofaWizard.savedEmail = d.recovery_email || '';
+    if (twofaWizard.mode !== 'change') twofaWizard.mode = 'view';
+    twofaWizard.step = 1;
+    renderTwoFAWizard();
+}
 
-    if (!d.enabled) {
+function renderTwoFAWizard() {
+    const box = document.getElementById('twofaBox');
+    if (!box) return;
+    const w = twofaWizard;
+
+    // ---- Обзор ----
+    if (w.mode === 'view') {
+        if (!w.enabled) {
+            box.innerHTML = `
+                <div style="text-align:left;font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:14px;">
+                    Двухфакторный пароль — второй этап входа. Он спрашивается <b>всегда</b>
+                    после пароля, кода из мессенджера или QR-кода.
+                    Даже если кто-то получит ваш код, без пароля он не войдёт.
+                </div>
+                <button class="tg-action-btn" style="background:var(--modal-accent);color:#fff;width:100%;"
+                        onclick="twofaWizard.mode='create';twofaWizard.step=1;renderTwoFAWizard()">
+                    <i class="fas fa-shield-halved"></i> Настроить двухфакторный пароль
+                </button>`;
+            return;
+        }
         box.innerHTML = `
-            <div style="text-align:left;font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:14px;">
-                Облачный пароль — это второй этап входа поверх кода из SMS.
-                Даже если кто-то получит ваш код, без пароля он не войдёт.
-            </div>
-            <div style="display:flex;flex-direction:column;gap:10px;">
-                <input id="faPw" type="password" class="tg-input" placeholder="Облачный пароль" autocomplete="new-password">
-                <input id="faPw2" type="password" class="tg-input" placeholder="Повторите пароль" autocomplete="new-password">
-                <input id="faHint" type="text" class="tg-input" placeholder="Подсказка (необязательно)" maxlength="80">
-                <input id="faEmail" type="email" class="tg-input" placeholder="Email для восстановления" autocomplete="email">
-                <button class="tg-action-btn" style="background:var(--modal-accent);color:#fff;" onclick="saveTwoFA()">
-                    <i class="fas fa-shield-halved"></i> Включить
-                </button>
+            <div style="text-align:left;">
+                <div class="premium-status-card" style="margin-top:0;">
+                    <div class="ps-emoji">🛡️</div>
+                    <div class="ps-main">
+                        <div class="ps-title">Включён</div>
+                        <div class="ps-sub">${w.savedHint ? 'Подсказка: ' + escapeHtml(w.savedHint) : 'Без подсказки'}</div>
+                        ${w.savedEmail ? `<div class="ps-sub">Восстановление: ${escapeHtml(w.savedEmail)}</div>` : ''}
+                    </div>
+                </div>
+                <div style="font-size:12px;color:var(--text-muted);margin-top:12px;line-height:1.5;">
+                    Пароль потребуется при любом входе: по паролю, по коду и по QR.
+                    Забыли? На странице входа есть «Забыли облачный пароль».
+                </div>
+                <div style="display:flex;gap:10px;margin-top:16px;">
+                    <button class="tg-action-btn" style="flex:1;background:var(--modal-btn-bg);color:var(--modal-fg);"
+                            onclick="twofaWizard.mode='change';twofaWizard.step=1;twofaWizard.current='';renderTwoFAWizard()">
+                        <i class="fas fa-key"></i> Изменить
+                    </button>
+                    <button class="tg-action-btn" style="flex:1;background:rgba(255,59,48,.2);color:#ff6b61;" onclick="disableTwoFA()">
+                        <i class="fas fa-power-off"></i> Отключить
+                    </button>
+                </div>
             </div>`;
         return;
     }
 
+    // ---- Пошаговый мастер: [текущий] → новый → подтверждение → подсказка ----
+    const isChange = w.mode === 'change';
+    const kind = twofaStepKind();
+    const stepTitles = {
+        current: 'Введите текущий двухфакторный пароль',
+        new: 'Придумайте новый пароль',
+        repeat: 'Повторите пароль для подтверждения',
+        hint: 'Подсказка и email для восстановления',
+    };
+    let inner = '';
+    if (kind === 'current') {
+        inner = `
+            <input id="faCurrent" type="password" class="tg-input" placeholder="Текущий двухфакторный пароль" autocomplete="current-password">
+            <button class="tg-action-btn" style="background:var(--modal-accent);color:#fff;" onclick="twofaNext()">Далее</button>`;
+    } else if (kind === 'new') {
+        inner = `
+            <input id="faPw" type="password" class="tg-input" placeholder="Новый пароль (минимум 4 символа)" autocomplete="new-password">
+            <button class="tg-action-btn" style="background:var(--modal-accent);color:#fff;" onclick="twofaNext()">Далее</button>`;
+    } else if (kind === 'repeat') {
+        inner = `
+            <input id="faPw2" type="password" class="tg-input" placeholder="Повторите пароль" autocomplete="new-password">
+            <button class="tg-action-btn" style="background:var(--modal-accent);color:#fff;" onclick="twofaNext()">Далее</button>`;
+    } else {
+        inner = `
+            <input id="faHint" type="text" class="tg-input" placeholder="Подсказка (необязательно)" maxlength="80" value="${escapeHtml(w.hint || '')}">
+            <input id="faEmail" type="email" class="tg-input" placeholder="Email для восстановления (необязательно)" autocomplete="email" value="${escapeHtml(w.email || '')}">
+            <button class="tg-action-btn" style="background:var(--modal-accent);color:#fff;" onclick="saveTwoFA()">
+                <i class="fas fa-shield-halved"></i> ${isChange ? 'Сохранить' : 'Включить'}
+            </button>`;
+    }
+
+    const label = stepTitles[kind];
+    const total = isChange ? 4 : 3;
+    const dots = Array.from({ length: total }, (_, i) => {
+        const n = i + 1;
+        return `<span style="width:7px;height:7px;border-radius:50%;background:${n <= w.step ? 'var(--modal-accent)' : 'rgba(128,128,128,.3)'};"></span>`;
+    }).join('');
+
     box.innerHTML = `
         <div style="text-align:left;">
-            <div class="premium-status-card" style="margin-top:0;">
-                <div class="ps-emoji">🛡️</div>
-                <div class="ps-main">
-                    <div class="ps-title">Включена</div>
-                    <div class="ps-sub">${d.hint ? 'Подсказка: ' + escapeHtml(d.hint) : ''}</div>
-                    ${d.recovery_email ? `<div class="ps-sub">Восстановление: ${escapeHtml(d.recovery_email)}</div>` : ''}
-                </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+                <div style="font-size:14px;font-weight:600;">${isChange ? 'Смена пароля' : 'Создание пароля'}</div>
+                <div style="display:flex;gap:4px;">${dots}</div>
             </div>
-            <div style="font-size:12px;color:var(--text-muted);margin-top:12px;line-height:1.5;">
-                Забыли пароль? На странице входа есть «Забыли облачный пароль» —
-                понадобится код входа и email, указанный выше.
-            </div>
-            <div style="display:flex;gap:10px;margin-top:16px;">
-                <button class="tg-action-btn" style="flex:1;background:rgba(255,59,48,.2);color:#ff6b61;" onclick="disableTwoFA()">
-                    <i class="fas fa-power-off"></i> Отключить
-                </button>
+            <div style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">${label}</div>
+            <div style="display:flex;flex-direction:column;gap:10px;">${inner}</div>
+            <div style="display:flex;gap:10px;margin-top:14px;">
+                <button class="tg-action-btn" style="flex:1;background:var(--modal-btn-bg);color:var(--modal-fg-muted);"
+                        onclick="twofaBack()"><i class="fas fa-arrow-left"></i> Назад</button>
             </div>
         </div>`;
 }
 
+function twofaStepKind() {
+    const w = twofaWizard;
+    if (w.mode === 'change' && w.step === 1) return 'current';
+    const s = w.step - (w.mode === 'change' ? 1 : 0);
+    if (s === 1) return 'new';
+    if (s === 2) return 'repeat';
+    return 'hint';
+}
+
+function twofaNext() {
+    const w = twofaWizard;
+    const kind = twofaStepKind();
+    if (kind === 'current') {
+        const v = document.getElementById('faCurrent')?.value || '';
+        if (!v) return showToast('Введите текущий пароль');
+        w.current = v;
+    } else if (kind === 'new') {
+        const v = document.getElementById('faPw')?.value || '';
+        if (v.length < 4) return showToast('Пароль минимум 4 символа');
+        w.pw = v;
+    } else if (kind === 'repeat') {
+        const v = document.getElementById('faPw2')?.value || '';
+        if (v !== w.pw) return showToast('Пароли не совпадают');
+    }
+    w.step += 1;
+    renderTwoFAWizard();
+}
+
+function twofaBack() {
+    const w = twofaWizard;
+    if (w.step <= 1) { w.mode = 'view'; w.step = 1; }
+    else w.step -= 1;
+    renderTwoFAWizard();
+}
+
 async function saveTwoFA() {
-    const a = document.getElementById('faPw')?.value || '';
-    const b = document.getElementById('faPw2')?.value || '';
-    if (a.length < 4) return showToast('Пароль минимум 4 символа');
-    if (a !== b) return showToast('Пароли не совпадают');
+    const w = twofaWizard;
+    w.hint = document.getElementById('faHint')?.value || '';
+    w.email = document.getElementById('faEmail')?.value || '';
     try {
         const r = await fetch('/api/2fa/setup', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                password: a,
-                hint: document.getElementById('faHint')?.value || null,
-                recovery_email: document.getElementById('faEmail')?.value || null,
+                password: w.pw,
+                hint: w.hint || null,
+                recovery_email: w.email || null,
+                current_password: w.mode === 'change' ? w.current : null,
             })
         });
         const d = await r.json();
-        if (d.success) { showToast('Двухэтапная проверка включена'); loadTwoFA(); }
-        else showToast(d.error || 'Ошибка');
+        if (d.success) {
+            showToast(w.mode === 'change' ? 'Двухфакторный пароль изменён' : 'Двухфакторный пароль включён');
+            w.mode = 'view';
+            loadTwoFA();
+        } else {
+            showToast(d.error || 'Ошибка');
+        }
     } catch (e) { showToast('Ошибка сети'); }
 }
 
 async function disableTwoFA() {
-    const v = prompt('Введите облачный пароль для отключения:');
+    const v = prompt('Введите двухфакторный пароль для отключения:');
     if (!v) return;
     try {
         const r = await fetch('/api/2fa/disable', {
@@ -330,7 +443,7 @@ async function disableTwoFA() {
             body: JSON.stringify({ password: v })
         });
         const d = await r.json();
-        if (d.success) { showToast('Двухэтапная проверка отключена'); loadTwoFA(); }
+        if (d.success) { showToast('Двухфакторный пароль отключён'); loadTwoFA(); }
         else showToast(d.error || 'Неверный пароль');
     } catch (e) { showToast('Ошибка сети'); }
 }
@@ -546,6 +659,16 @@ function injectSecurityRows(attempt) {
         return;
     }
 
+    // Контент модалки подгружается fetch-запросом уже после вызова
+    // injectSecurityRows(), поэтому если разметки ещё нет — коротко ждём.
+    if (!body.querySelector('#privacyMessages') &&
+        !body.querySelector('.tg-contacts-list') &&
+        !body.querySelector('#secRows') &&
+        !body.querySelector('#importContactsBtn')) {
+        if (attempt < 40) setTimeout(() => injectSecurityRows(attempt + 1), 100);
+        return;
+    }
+
     // В «Конфиденциальности» — код приложения и 2FA
     if (body.querySelector('#privacyMessages') && !body.querySelector('#secRows')) {
         const rows = document.createElement('div');
@@ -575,8 +698,8 @@ function injectSecurityRows(attempt) {
                     <i class="fas fa-shield-halved"></i>
                 </div>
                 <div style="flex:1;">
-                    <div style="font-size:15px;">Двухэтапная проверка</div>
-                    <div style="font-size:12px;color:var(--modal-fg-muted);" id="twofaStatus">Облачный пароль поверх кода входа</div>
+                    <div style="font-size:15px;">Двухфакторный пароль</div>
+                    <div style="font-size:12px;color:var(--modal-fg-muted);" id="twofaStatus">Второй этап при любом входе</div>
                 </div>
                 <i class="fas fa-chevron-right" style="color:var(--modal-fg-muted);font-size:12px;"></i>
             </div>`;

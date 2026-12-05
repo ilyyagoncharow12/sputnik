@@ -462,6 +462,76 @@
             display: none;
         }
 
+        /* ===== Вход по QR ===== */
+        .qr-login-box {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            text-align: center;
+            gap: 8px;
+            padding: 6px 0 4px;
+        }
+
+        .qr-login-image {
+            width: 232px;
+            max-width: 72vw;
+            aspect-ratio: 1;
+            background: #fff;
+            border-radius: 18px;
+            padding: 10px;
+            box-shadow: 0 10px 30px rgba(51, 65, 85, 0.16);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .qr-login-image svg {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        .qr-login-placeholder {
+            color: #94a3b8;
+            font-size: 12px;
+        }
+
+        .qr-login-title {
+            font-family: 'Unbounded', cursive;
+            font-size: 14px;
+            font-weight: 700;
+            color: #1e293b;
+            margin-top: 6px;
+        }
+
+        .qr-login-hint {
+            font-size: 12px;
+            line-height: 1.5;
+            color: #64748b;
+            max-width: 320px;
+        }
+
+        .qr-login-status {
+            font-size: 12.5px;
+            font-weight: 600;
+            color: #6d28d9;
+            min-height: 18px;
+        }
+
+        .qr-login-status.error { color: #dc2626; }
+
+        .qr-login-refresh {
+            border: none;
+            background: #eef1f8;
+            color: #475569;
+            border-radius: 11px;
+            padding: 8px 14px;
+            font-family: inherit;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
         .code-row {
             display: flex;
             gap: 8px;
@@ -1175,9 +1245,10 @@
                     <div class="login-modes">
                         <button type="button" class="login-mode active" data-mode="password" onclick="setLoginMode('password')">🔑 Пароль</button>
                         <button type="button" class="login-mode" data-mode="code" onclick="setLoginMode('code')">🔢 Код</button>
+                        <button type="button" class="login-mode" data-mode="qr" onclick="setLoginMode('qr')">📷 QR</button>
                     </div>
 
-                    <div class="form-group">
+                    <div class="form-group" id="loginPhoneGroup">
                         <label>Номер телефона</label>
                         <input type="tel" name="phone" id="loginPhone"
                                placeholder="+7 999 123 45 67"
@@ -1219,6 +1290,24 @@
                             <div class="input-hint" id="codeStatus">
                                 Код придёт в системный чат @sputnik
                             </div>
+                        </div>
+                    </div>
+
+                    <!-- Вход по QR-коду -->
+                    <div class="login-pane hidden" id="loginPaneQr">
+                        <div class="qr-login-box">
+                            <div id="qrLoginImage" class="qr-login-image">
+                                <span class="qr-login-placeholder">Загрузка QR-кода…</span>
+                            </div>
+                            <div class="qr-login-title">Вход по QR-коду</div>
+                            <div class="qr-login-hint" id="qrLoginHint">
+                                Откройте Спутник на телефоне: Настройки → Активные сессии → «Подключить устройство»
+                                и отсканируйте этот код.
+                            </div>
+                            <div class="qr-login-status" id="qrLoginStatus"></div>
+                            <button type="button" class="qr-login-refresh" id="qrRefreshBtn" onclick="startQrLogin(true)">
+                                <i class="fas fa-rotate"></i> Обновить QR
+                            </button>
                         </div>
                     </div>
 
@@ -1606,7 +1695,7 @@
                 if (res.j && res.j.twofa_required) {
                     btn.disabled = false;
                     btn.textContent = 'Войти';
-                    showTwoFA(res.j.phone, res.j.hint);
+                    showTwoFA(res.j.phone, res.j.hint, res.j.challenge);
                     return;
                 }
                 if (res.status >= 400) {
@@ -1638,11 +1727,11 @@
 
         // ===== ЭТАП 2: ОБЛАЧНЫЙ ПАРОЛЬ (2FA) =====
         let twofaPhone = '';
-        let twofaAcceptAgreement = false;
+        let twofaChallenge = '';
 
-        function showTwoFA(phone, hint) {
+        function showTwoFA(phone, hint, challenge) {
             twofaPhone = phone || '';
-            twofaAcceptAgreement = document.getElementById('loginAgreementCheck').checked;
+            twofaChallenge = challenge || '';
             document.getElementById('twofaPhone').textContent = twofaPhone;
             const h = document.getElementById('twofaHint');
             if (hint) { h.textContent = 'Подсказка: ' + hint; h.style.display = 'block'; }
@@ -1674,8 +1763,7 @@
             fetch('/api/2fa/verify', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ phone: twofaPhone, password: pw,
-                                       agreement_accepted: twofaAcceptAgreement })
+                body: JSON.stringify({ challenge: twofaChallenge, password: pw })
             })
             .then(r => r.json())
             .then(d => {
@@ -1753,14 +1841,17 @@
             if (overlay) overlay.style.display = 'none';
         }
 
-        // ===== ПЕРЕКЛЮЧЕНИЕ «ПАРОЛЬ / КОД» =====
+        // ===== ПЕРЕКЛЮЧЕНИЕ «ПАРОЛЬ / КОД / QR» =====
         function setLoginMode(mode) {
             const authType = document.getElementById('authType');
             const pwdPane = document.getElementById('loginPanePassword');
             const codePane = document.getElementById('loginPaneCode');
+            const qrPane = document.getElementById('loginPaneQr');
+            const phoneGroup = document.getElementById('loginPhoneGroup');
             const status = document.getElementById('loginStatus');
             const codeStatus = document.getElementById('codeStatus');
             const sendBtn = document.getElementById('sendCodeBtn');
+            const submitBtn = document.getElementById('loginBtn');
 
             document.querySelectorAll('.login-mode').forEach(b => {
                 b.classList.toggle('active', b.dataset.mode === mode);
@@ -1768,10 +1859,15 @@
 
             authType.value = mode;
             status.textContent = '';
+            pwdPane.classList.add('hidden');
+            codePane.classList.add('hidden');
+            qrPane.classList.add('hidden');
+            stopQrLogin();
 
             if (mode === 'code') {
-                pwdPane.classList.add('hidden');
+                phoneGroup.style.display = '';
                 codePane.classList.remove('hidden');
+                submitBtn.style.display = '';
                 // Скрытое поле с required блокирует отправку формы — снимаем
                 document.getElementById('loginPassword').required = false;
                 document.getElementById('loginCode').required = true;
@@ -1780,13 +1876,116 @@
                 sendBtn.disabled = false;
                 sendBtn.textContent = 'Получить код';
                 document.getElementById('loginCode').focus();
+            } else if (mode === 'qr') {
+                phoneGroup.style.display = 'none';
+                qrPane.classList.remove('hidden');
+                submitBtn.style.display = 'none';
+                document.getElementById('loginPassword').required = false;
+                document.getElementById('loginCode').required = false;
+                startQrLogin();
             } else {
-                codePane.classList.add('hidden');
+                phoneGroup.style.display = '';
                 pwdPane.classList.remove('hidden');
+                submitBtn.style.display = '';
                 document.getElementById('loginCode').required = false;
                 document.getElementById('loginPassword').required = true;
                 document.getElementById('loginPassword').focus();
             }
+        }
+
+        // ===== ВХОД ПО QR-КОДУ =====
+        let qrLoginToken = '';
+        let qrLoginTimer = null;
+        let qrLoginPolling = false;
+
+        function stopQrLogin() {
+            if (qrLoginTimer) clearTimeout(qrLoginTimer);
+            qrLoginTimer = null;
+            qrLoginPolling = false;
+        }
+
+        function qrSetStatus(text, isError) {
+            const el = document.getElementById('qrLoginStatus');
+            if (!el) return;
+            el.textContent = text || '';
+            el.className = 'qr-login-status' + (isError ? ' error' : '');
+        }
+
+        function startQrLogin(force) {
+            if (qrLoginPolling && !force) return;
+            stopQrLogin();
+            qrLoginPolling = true;
+            qrSetStatus('Получаем QR-код…');
+            const img = document.getElementById('qrLoginImage');
+            if (img) img.innerHTML = '<span class="qr-login-placeholder">Загрузка QR-кода…</span>';
+
+            fetch('/api/qr_login/new', { method: 'POST' })
+                .then(r => r.json())
+                .then(d => {
+                    if (!qrLoginPolling) return;
+                    if (!d.success) {
+                        qrSetStatus(d.error || 'Не удалось создать QR-код', true);
+                        qrLoginPolling = false;
+                        return;
+                    }
+                    qrLoginToken = d.token;
+                    if (img) img.innerHTML = d.qr_svg || '';
+                    qrSetStatus('Ожидаем подтверждения…');
+                    pollQrLogin();
+                })
+                .catch(() => {
+                    qrSetStatus('Ошибка соединения с сервером', true);
+                    qrLoginPolling = false;
+                });
+        }
+
+        function pollQrLogin() {
+            if (!qrLoginPolling || !qrLoginToken) return;
+            fetch('/api/qr_login/poll/' + encodeURIComponent(qrLoginToken))
+                .then(r => r.json())
+                .then(d => {
+                    if (!qrLoginPolling) return;
+                    if (d.status === 'approved') {
+                        stopQrLogin();
+                        qrSetStatus('Устройство подтверждено. Входим…');
+                        confirmQrLogin();
+                        return;
+                    }
+                    if (d.status === 'expired' || d.status === 'missing' ||
+                        d.status === 'rejected' || d.status === 'confirmed') {
+                        qrSetStatus('QR-код истёк — создаём новый…');
+                        startQrLogin(true);
+                        return;
+                    }
+                    qrLoginTimer = setTimeout(pollQrLogin, 1500);
+                })
+                .catch(() => {
+                    qrLoginTimer = setTimeout(pollQrLogin, 2500);
+                });
+        }
+
+        function confirmQrLogin() {
+            const agreement = document.getElementById('loginAgreementCheck').checked;
+            fetch('/api/qr_login/confirm', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: qrLoginToken, agreement_accepted: agreement })
+            })
+            .then(r => r.json())
+            .then(d => {
+                if (d.twofa_required) {
+                    qrSetStatus('Введите двухфакторный пароль');
+                    showTwoFA(d.phone, d.hint, d.challenge);
+                    return;
+                }
+                if (d.success) {
+                    window.location.href = d.redirect || '/chat';
+                } else {
+                    qrSetStatus(d.error || 'Не удалось войти', true);
+                    startQrLogin(true);
+                }
+            })
+            .catch(() => qrSetStatus('Ошибка соединения с сервером', true));
         }
 
         // ===== ОТПРАВКА КОДА ВХОДА =====

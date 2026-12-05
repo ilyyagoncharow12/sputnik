@@ -1226,6 +1226,34 @@ def init_db():
     cur3.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS cloud_password_hint TEXT')
     cur3.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_email TEXT')
 
+    # Архив чатов (у каждого пользователя свой) и вход по QR-коду.
+    cur3.execute('''
+        CREATE TABLE IF NOT EXISTS archived_chats (
+            user_id INTEGER NOT NULL,
+            chat_type TEXT NOT NULL,
+            chat_id INTEGER NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT ((NOW() AT TIME ZONE 'UTC' + INTERVAL '3 hours')),
+            PRIMARY KEY (user_id, chat_type, chat_id)
+        )
+    ''')
+    cur3.execute('CREATE INDEX IF NOT EXISTS ix_archived_chats_user ON archived_chats(user_id)')
+    cur3.execute('''
+        CREATE TABLE IF NOT EXISTS qr_login_sessions (
+            token TEXT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT 'pending',
+            user_id INTEGER,
+            client_ip TEXT,
+            client_agent TEXT,
+            approver_ip TEXT,
+            approver_agent TEXT,
+            created_at TIMESTAMPTZ DEFAULT ((NOW() AT TIME ZONE 'UTC' + INTERVAL '3 hours')),
+            expires_at TIMESTAMPTZ NOT NULL,
+            approved_at TIMESTAMPTZ
+        )
+    ''')
+    cur3.execute('CREATE INDEX IF NOT EXISTS ix_qr_login_expires ON qr_login_sessions(expires_at)')
+    cur3.execute('CREATE INDEX IF NOT EXISTS ix_qr_login_user ON qr_login_sessions(user_id)')
+
     # Блокировка приложения passcode (как в Telegram)
     cur3.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS app_passcode_hash TEXT')
     cur3.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS app_passcode_hint TEXT')
@@ -3977,6 +4005,127 @@ def get_user_chats(user_id):
     return all_chats
 
 
+# ---------- АРХИВ ЧАТОВ ----------
+def archive_chat(user_id, chat_type, chat_id):
+    """Убирает чат в архив у конкретного пользователя (личный архив)."""
+    conn = get_db()
+    cur = dict_cursor(conn)
+    try:
+        cur.execute('''
+            INSERT INTO archived_chats (user_id, chat_type, chat_id)
+            VALUES (%s, %s, %s) ON CONFLICT DO NOTHING
+        ''', (user_id, chat_type, int(chat_id)))
+        conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def unarchive_chat(user_id, chat_type, chat_id):
+    conn = get_db()
+    cur = dict_cursor(conn)
+    cur.execute('DELETE FROM archived_chats WHERE user_id = %s AND chat_type = %s AND chat_id = %s',
+                (user_id, chat_type, int(chat_id)))
+    conn.commit()
+    conn.close()
+    return True
+
+
+def get_archived_chats(user_id):
+    """Список {'chat_type', 'chat_id'} из архива пользователя."""
+    conn = get_db()
+    cur = dict_cursor(conn)
+    cur.execute('SELECT chat_type, chat_id FROM archived_chats WHERE user_id = %s ORDER BY created_at DESC',
+                (user_id,))
+    rows = cur.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def is_chat_archived(user_id, chat_type, chat_id):
+    conn = get_db()
+    cur = dict_cursor(conn)
+    cur.execute('SELECT 1 FROM archived_chats WHERE user_id = %s AND chat_type = %s AND chat_id = %s',
+                (user_id, chat_type, int(chat_id)))
+    row = cur.fetchone()
+    conn.close()
+    return row is not None
+
+
+def mark_messages_read(user_id, chat_type=None, chat_id=None):
+    """Помечает чужие сообщения прочитанными.
+
+    Без chat_type/chat_id — во всех доступных чатах/группах/каналах,
+    иначе только в указанном. Возвращает словарь
+    {'personal': {chat_id: [message_ids]}, 'total': N} — id личных
+    сообщений нужны, чтобы отправитель увидел галочки «прочитано».
+    """
+    conn = get_db()
+    cur = dict_cursor(conn)
+    try:
+        personal_ids = []
+        group_ids = []
+        channel_ids = []
+
+        if chat_type == 'personal' and chat_id:
+            cur.execute('SELECT id FROM chats WHERE id = %s AND (user1_id = %s OR user2_id = %s)',
+                        (chat_id, user_id, user_id))
+            personal_ids = [r['id'] for r in cur.fetchall()]
+        elif chat_type == 'group' and chat_id:
+            cur.execute('SELECT group_id FROM group_members WHERE group_id = %s AND user_id = %s',
+                        (chat_id, user_id))
+            group_ids = [r['group_id'] for r in cur.fetchall()]
+        elif chat_type == 'channel' and chat_id:
+            cur.execute('SELECT channel_id FROM channel_subscribers WHERE channel_id = %s AND user_id = %s',
+                        (chat_id, user_id))
+            channel_ids = [r['channel_id'] for r in cur.fetchall()]
+        else:
+            cur.execute('SELECT id FROM chats WHERE user1_id = %s OR user2_id = %s', (user_id, user_id))
+            personal_ids = [r['id'] for r in cur.fetchall()]
+            cur.execute('SELECT group_id FROM group_members WHERE user_id = %s', (user_id,))
+            group_ids = [r['group_id'] for r in cur.fetchall()]
+            cur.execute('SELECT channel_id FROM channel_subscribers WHERE user_id = %s', (user_id,))
+            channel_ids = [r['channel_id'] for r in cur.fetchall()]
+
+        personal = {}
+        total = 0
+        if personal_ids:
+            ph = ','.join(['%s'] * len(personal_ids))
+            cur.execute(f'SELECT id, chat_id FROM messages WHERE chat_id IN ({ph}) '
+                        'AND sender_id != %s AND is_read = FALSE AND is_deleted = FALSE',
+                        personal_ids + [user_id])
+            for r in cur.fetchall():
+                personal.setdefault(r['chat_id'], []).append(r['id'])
+                total += 1
+            cur.execute(f'UPDATE messages SET is_read = TRUE WHERE chat_id IN ({ph}) '
+                        'AND sender_id != %s AND is_read = FALSE', personal_ids + [user_id])
+
+        if group_ids:
+            ph = ','.join(['%s'] * len(group_ids))
+            cur.execute(f'SELECT COUNT(*) AS n FROM messages WHERE group_id IN ({ph}) '
+                        'AND sender_id != %s AND is_read = FALSE AND is_deleted = FALSE',
+                        group_ids + [user_id])
+            total += (cur.fetchone() or {}).get('n', 0)
+            cur.execute(f'UPDATE messages SET is_read = TRUE WHERE group_id IN ({ph}) '
+                        'AND sender_id != %s AND is_read = FALSE', group_ids + [user_id])
+
+        if channel_ids:
+            ph = ','.join(['%s'] * len(channel_ids))
+            cur.execute(f'SELECT COUNT(*) AS n FROM messages WHERE channel_id IN ({ph}) '
+                        'AND sender_id != %s AND is_read = FALSE AND is_deleted = FALSE',
+                        channel_ids + [user_id])
+            total += (cur.fetchone() or {}).get('n', 0)
+            cur.execute(f'UPDATE messages SET is_read = TRUE WHERE channel_id IN ({ph}) '
+                        'AND sender_id != %s AND is_read = FALSE', channel_ids + [user_id])
+
+        conn.commit()
+        return {'personal': personal, 'total': total}
+    finally:
+        conn.close()
+
+
 def send_message(chat_id=None, group_id=None, channel_id=None, sender_id=None, content=None,
                  file_type=None, file_path=None, file_name=None, file_size=None,
                  reply_to_id=None, forwarded_from_id=None, forwarded_from_user_id=None,
@@ -5656,6 +5805,84 @@ def session_token_active(session_token):
         return cur.fetchone() is not None
     finally:
         conn.close()
+
+
+# ----- ВХОД ПО QR-КОДУ -----
+def create_qr_login(token, client_ip, client_agent, ttl=120):
+    """Создаёт ожидающий QR-вход (живёт ttl секунд)."""
+    conn = get_db()
+    cur = dict_cursor(conn)
+    expires_at = get_moscow_datetime() + timedelta(seconds=int(ttl))
+    cur.execute('''
+        INSERT INTO qr_login_sessions (token, status, client_ip, client_agent, expires_at)
+        VALUES (%s, 'pending', %s, %s, %s)
+    ''', (token, client_ip or '', (client_agent or '')[:400], expires_at))
+    conn.commit()
+    conn.close()
+
+
+def get_qr_login(token):
+    conn = get_db()
+    cur = dict_cursor(conn)
+    cur.execute('SELECT * FROM qr_login_sessions WHERE token = %s', (token,))
+    row = cur.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def approve_qr_login(token, user_id, approver_ip, approver_agent):
+    """Подтверждает вход с уже авторизованного устройства.
+
+    Возвращает True только для живого ожидающего токена.
+    """
+    conn = get_db()
+    cur = dict_cursor(conn)
+    cur.execute('''
+        UPDATE qr_login_sessions
+        SET status = 'approved', user_id = %s, approver_ip = %s,
+            approver_agent = %s, approved_at = %s
+        WHERE token = %s AND status = 'pending'
+          AND expires_at > (NOW() AT TIME ZONE 'UTC' + INTERVAL '3 hours')
+        RETURNING token
+    ''', (user_id, approver_ip or '', (approver_agent or '')[:400],
+          get_moscow_datetime(), token))
+    row = cur.fetchone()
+    conn.commit()
+    conn.close()
+    return row is not None
+
+
+def reject_qr_login(token):
+    conn = get_db()
+    cur = dict_cursor(conn)
+    cur.execute("UPDATE qr_login_sessions SET status = 'rejected' "
+                "WHERE token = %s AND status IN ('pending', 'approved')", (token,))
+    conn.commit()
+    conn.close()
+
+
+def consume_qr_login(token):
+    """Помечает QR-вход использованным. True — если именно этот вызов его закрыл."""
+    conn = get_db()
+    cur = dict_cursor(conn)
+    cur.execute("UPDATE qr_login_sessions SET status = 'confirmed' "
+                "WHERE token = %s AND status = 'approved' RETURNING token", (token,))
+    row = cur.fetchone()
+    conn.commit()
+    conn.close()
+    return row is not None
+
+
+def cleanup_qr_logins():
+    """Удаляет просроченные и старые QR-входы."""
+    conn = get_db()
+    cur = dict_cursor(conn)
+    cur.execute("DELETE FROM qr_login_sessions WHERE expires_at < "
+                "(NOW() AT TIME ZONE 'UTC' + INTERVAL '3 hours')")
+    cur.execute("DELETE FROM qr_login_sessions WHERE created_at < %s",
+                (get_moscow_datetime() - timedelta(days=1),))
+    conn.commit()
+    conn.close()
 
 
 # ----- ПРЕДЗАГРУЗОЧНЫЕ АВАТАРКИ -----

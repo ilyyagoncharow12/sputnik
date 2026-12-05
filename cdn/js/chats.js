@@ -40,6 +40,7 @@
             }
         }
         document.title = total > 0 ? `(${total}) Спутник` : 'Спутник';
+        renderArchiveBar();
     }
 
     // ===== Р—РђРљР Р•РџР›Р•РќРР• Р§РђРўРђ =====
@@ -120,25 +121,285 @@
             .catch(err => console.error('Error loading channels:', err));
     }
 
+    // ===== АРХИВ ЧАТОВ =====
+    let archiveView = false;
+    let archivedKeys = new Set();
+    let archivedChatsData = [];
+
+    function chatArchiveKey(type, id) {
+        return String(type || 'personal') + ':' + parseInt(id || 0);
+    }
+
+    function isChatArchived(type, id) {
+        return archivedKeys.has(chatArchiveKey(type, id));
+    }
+
+    function loadArchivedState() {
+        return fetch('/api/get_archived')
+            .then(r => r.json())
+            .then(list => {
+                archivedKeys = new Set((list || []).map(x => chatArchiveKey(x.chat_type, x.chat_id)));
+                renderArchiveBar();
+                // Список мог отрисоваться раньше архива — перерисовываем,
+                // чтобы архивные чаты не остались в основной ленте.
+                if (currentTab !== 'chats') return;
+                if (typeof currentFolderId !== 'undefined' && currentFolderId) {
+                    // Папка перерисуется сама, когда foldersData загрузится;
+                    // не затираем её обычным списком.
+                    if (typeof foldersData !== 'undefined' &&
+                        (foldersData || []).some(f => f.id === currentFolderId) &&
+                        typeof selectFolder === 'function') {
+                        selectFolder(currentFolderId);
+                    }
+                } else {
+                    renderChatsList();
+                }
+            })
+            .catch(() => {});
+    }
+
+    function renderArchiveBar() {
+        const bar = document.getElementById('archiveBar');
+        if (!bar) return;
+        const count = document.getElementById('archiveBarCount');
+        const unread = document.getElementById('archiveBarUnread');
+        const n = archivedKeys.size;
+        if (count) count.textContent = n ? String(n) : '';
+        const seen = new Map();
+        [...(chatsData || []), ...(groupsData || []), ...(channelsData || [])].forEach(c => {
+            const key = chatArchiveKey(c.chat_type, c.chat_id || c.id);
+            if (!seen.has(key)) seen.set(key, c);
+        });
+        const totalUnread = [...seen.entries()]
+            .filter(([key]) => archivedKeys.has(key))
+            .reduce((s, [, c]) => s + (parseInt(c.unread_count, 10) || 0), 0);
+        if (unread) {
+            unread.textContent = totalUnread ? String(totalUnread) : '';
+            unread.style.display = totalUnread ? '' : 'none';
+        }
+        bar.classList.toggle('has-chats', n > 0);
+    }
+
+    function revealArchiveBar() {
+        const bar = document.getElementById('archiveBar');
+        if (!bar) return;
+        bar.classList.add('revealed');
+        clearTimeout(bar.__hideTimer);
+        bar.__hideTimer = setTimeout(() => {
+            if (!archiveView) bar.classList.remove('revealed');
+        }, 5000);
+    }
+
+    function refreshChatListView() {
+        try {
+            if (typeof currentFolderId !== 'undefined' && currentFolderId &&
+                typeof selectFolder === 'function' && typeof foldersData !== 'undefined' &&
+                (foldersData || []).some(f => f.id === currentFolderId)) {
+                selectFolder(currentFolderId);
+                return;
+            }
+        } catch (e) {}
+        renderChatsList();
+    }
+
+    function toggleArchiveView() {
+        if (archiveView) { exitArchiveView(); return; }
+        archiveView = true;
+        document.getElementById('archiveBar')?.classList.add('revealed');
+        fetch('/api/get_chats_list')
+            .then(r => r.json())
+            .then(list => {
+                archivedChatsData = (list || []).filter(c =>
+                    isChatArchived(c.chat_type, c.chat_id || c.id));
+                refreshChatListView();
+            })
+            .catch(() => { archiveView = false; });
+    }
+
+    function exitArchiveView() {
+        archiveView = false;
+        refreshChatListView();
+    }
+
+    function setChatArchived(type, id, archive) {
+        fetch(archive ? '/api/archive_chat' : '/api/unarchive_chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_type: type, chat_id: id })
+        })
+        .then(r => r.json())
+        .then(d => {
+            if (!d.success) { showToast('Не удалось изменить архив'); return; }
+            const key = chatArchiveKey(type, id);
+            if (archive) archivedKeys.add(key); else archivedKeys.delete(key);
+            if (!archive) archivedChatsData = archivedChatsData.filter(c =>
+                chatArchiveKey(c.chat_type, c.chat_id || c.id) !== key);
+            renderArchiveBar();
+            refreshChatListView();
+            showToast(archive ? '📥 Чат в архиве' : '📤 Чат возвращён из архива');
+        })
+        .catch(() => showToast('Ошибка сети'));
+    }
+
+    function markAllRead() {
+        fetch('/api/mark_all_read', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+        })
+        .then(r => r.json())
+        .then(d => {
+            if (!d.success) { showToast('Не удалось отметить прочитанным'); return; }
+            showToast(d.total ? `✅ Прочитано: ${d.total}` : '✅ Новых сообщений нет');
+            loadChatsList();
+            if (typeof loadGroupsList === 'function') loadGroupsList();
+            if (typeof loadChannelsList === 'function') loadChannelsList();
+        })
+        .catch(() => showToast('Ошибка сети'));
+    }
+
+    function markChatRead(type, realId, openId) {
+        fetch('/api/mark_all_read', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_type: type, chat_id: realId })
+        })
+        .then(r => r.json())
+        .then(d => {
+            if (d.success) {
+                loadChatsList();
+                if (typeof loadGroupsList === 'function') loadGroupsList();
+                if (typeof loadChannelsList === 'function') loadChannelsList();
+                if (currentChat && String(currentChat.id) === String(openId)) {
+                    if (typeof refreshMessages === 'function') refreshMessages();
+                }
+            }
+        })
+        .catch(() => {});
+    }
+
+    // ---- Контекстное меню чата (ПКМ на ПК, долгое нажатие на телефоне) ----
+    let chatMenuEl = null;
+
+    function closeChatItemMenu() {
+        if (chatMenuEl) { chatMenuEl.remove(); chatMenuEl = null; }
+    }
+
+    function showChatItemMenu(event, item) {
+        if (event && event.preventDefault) event.preventDefault();
+        closeChatItemMenu();
+        const type = item.dataset.chatType || 'personal';
+        const realId = parseInt(item.dataset.realChatId || item.dataset.chatId);
+        const openId = parseInt(item.dataset.chatId);
+        const archived = isChatArchived(type, realId);
+        const menu = document.createElement('div');
+        menu.className = 'chat-context-menu';
+        menu.innerHTML = `
+            <button type="button" onclick="setChatArchived('${type}', ${realId}, ${archived ? 'false' : 'true'});closeChatItemMenu();">
+                <i class="fas fa-${archived ? 'box-open' : 'archive'}"></i>
+                ${archived ? 'Вернуть из архива' : 'В архив'}
+            </button>
+            <button type="button" onclick="markChatRead('${type}', ${realId}, ${openId});closeChatItemMenu();">
+                <i class="fas fa-check-double"></i> Прочитать
+            </button>`;
+        document.body.appendChild(menu);
+        const x = Math.max(8, Math.min(event.clientX || 40, window.innerWidth - 220));
+        const y = Math.max(8, Math.min(event.clientY || 40, window.innerHeight - 130));
+        menu.style.left = x + 'px';
+        menu.style.top = y + 'px';
+        chatMenuEl = menu;
+        setTimeout(() => {
+            document.addEventListener('click', closeChatItemMenu, { once: true });
+            document.addEventListener('scroll', closeChatItemMenu, { once: true, capture: true });
+        }, 30);
+    }
+
+    function installChatItemGestures() {
+        const list = document.getElementById('chatsList');
+        if (!list || list.__chatGestures) return;
+        list.__chatGestures = true;
+
+        let pressTimer = null;
+        let pressPoint = null;
+        list.addEventListener('touchstart', e => {
+            const item = e.target.closest('.chat-item');
+            if (!item || e.touches.length !== 1) return;
+            const t = e.touches[0];
+            pressPoint = { x: t.clientX, y: t.clientY };
+            pressTimer = setTimeout(() => {
+                pressTimer = null;
+                showChatItemMenu({ clientX: t.clientX, clientY: t.clientY }, item);
+            }, 500);
+        }, { passive: true });
+        const cancelPress = () => {
+            if (pressTimer) clearTimeout(pressTimer);
+            pressTimer = null;
+        };
+        list.addEventListener('touchend', cancelPress);
+        list.addEventListener('touchcancel', cancelPress);
+        list.addEventListener('touchmove', e => {
+            if (!pressPoint) return;
+            const t = e.touches[0];
+            if (Math.hypot(t.clientX - pressPoint.x, t.clientY - pressPoint.y) > 10) cancelPress();
+        }, { passive: true });
+
+        // Как в Telegram на телефоне: потянуть список вниз на самом верху —
+        // появляется строка «Архив».
+        let pullStartY = null;
+        list.addEventListener('touchstart', e => {
+            if (e.touches.length === 1 && list.scrollTop <= 0) pullStartY = e.touches[0].clientY;
+        }, { passive: true });
+        list.addEventListener('touchmove', e => {
+            if (pullStartY === null) return;
+            if (e.touches[0].clientY - pullStartY > 55) {
+                revealArchiveBar();
+                pullStartY = null;
+            }
+        }, { passive: true });
+        list.addEventListener('touchend', () => { pullStartY = null; });
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        loadArchivedState();
+        installChatItemGestures();
+    });
+
     function renderChatsList() {
         const container = document.getElementById('chatsList');
         let data = [];
 
-        if (currentTab === 'groups') data = groupsData;
+        if (archiveView) {
+            data = archivedChatsData;
+        } else if (currentTab === 'groups') data = groupsData;
         else if (currentTab === 'channels') data = channelsData;
         else data = chatsData;
 
+        if (!archiveView) {
+            data = (data || []).filter(c => !isChatArchived(c.chat_type, c.chat_id || c.id));
+        }
+
+        const archiveHeader = archiveView ? `
+            <div class="archive-view-header">
+                <button type="button" class="archive-back-btn" onclick="exitArchiveView()">
+                    <i class="fas fa-arrow-left"></i>
+                </button>
+                <span class="archive-view-title">Архив</span>
+                <button type="button" class="archive-readall-btn" onclick="markAllRead()" title="Прочитать всё">
+                    <i class="fas fa-check-double"></i>
+                </button>
+            </div>` : '';
+
         if (!data || !data.length) {
-            container.innerHTML = `
+            container.innerHTML = archiveHeader + `
                 <div class="empty-state">
-                    <i class="fas fa-comment"></i>
-                    <p>Нет чатов</p>
+                    <i class="fas ${archiveView ? 'fa-box-open' : 'fa-comment'}"></i>
+                    <p>${archiveView ? 'Архив пуст' : 'Нет чатов'}</p>
                 </div>
             `;
             return;
         }
 
-        container.innerHTML = data.map(c => {
+        container.innerHTML = archiveHeader + data.map(c => {
             let chatId, openId, chatType;
 
             if (c.chat_type) {
@@ -180,11 +441,16 @@
                 <div class="chat-item ${c.is_pinned ? 'pinned' : ''} ${isActive ? 'active' : ''} ${hasDraft ? 'has-draft' : ''}"
                      data-chat-id="${openId}"
                      data-chat-type="${chatType}"
-                     onclick="openChat(${openId}, '${chatType}')">
+                     data-real-chat-id="${chatId}"
+                     onclick="openChat(${openId}, '${chatType}')"
+                     oncontextmenu="return showChatItemMenu(event, this)">
                     ${hasDraft ? `<span class="chat-draft-dot"></span>` : ''}
-                    ${chatType === 'personal' ? `<div class="pin-button" onclick="event.stopPropagation();togglePin(this, ${chatId})">
+                    ${archiveView ? `<div class="pin-button archive-unbtn" title="Вернуть из архива"
+                        onclick="event.stopPropagation();setChatArchived('${chatType}', ${chatId}, false)">
+                        <i class="fas fa-box-open"></i>
+                    </div>` : (chatType === 'personal' ? `<div class="pin-button" onclick="event.stopPropagation();togglePin(this, ${chatId})">
                         <i class="fas fa-thumbtack" style="color: ${c.is_pinned ? '#10b981' : 'var(--text-muted)'};"></i>
-                    </div>` : ''}
+                    </div>` : '')}
                     <div class="chat-avatar ${avatarClass}">
                         ${c.has_blocked_me ? `<i class="fas fa-user-slash" style="color:#8e8e93;"></i>` : (c.is_banned ? `<span>❄</span>` : (c.avatar ? `<img src="/${c.avatar}">` : `<span>${(c.name || '?')[0].toUpperCase()}</span>`))}
                     </div>

@@ -7,6 +7,8 @@ import secrets
 import sys
 import time
 import base64
+import hashlib
+import hmac
 import html as html_lib
 from urllib.parse import quote as url_quote
 from collections import defaultdict, deque
@@ -55,6 +57,9 @@ from database import (
     add_to_favorites, get_favorites,
     add_call, update_call_status, get_call_history,
     add_session, get_user_sessions, delete_session, delete_all_sessions_except,
+    archive_chat, unarchive_chat, get_archived_chats, mark_messages_read,
+    create_qr_login, get_qr_login, approve_qr_login, reject_qr_login,
+    consume_qr_login, cleanup_qr_logins,
     create_story, get_stories_for_user, add_story_interaction, add_story_reaction, add_story_view,
     get_story_likes, get_story_viewers, get_story_reactions, delete_expired_stories,
     get_user_settings, get_privacy_settings, update_privacy_settings,
@@ -346,6 +351,78 @@ def note_auth_failure(key):
 
 def clear_auth_failures(key):
     AUTH_FAILURES.pop(key, None)
+
+
+# ===== 2FA: одноразовое подтверждение после первого фактора =====
+# Раньше /api/2fa/verify принимал просто телефон + облачный пароль, поэтому
+# можно было войти, зная только облачный пароль (без пароля/кода входа).
+# Теперь после успешного первого фактора сервер выдаёт подписанный
+# одноразовый challenge, и облачный пароль проверяется только вместе с ним.
+TWOFA_CHALLENGE_TTL = 300
+_TWOFA_USED_NONCES = set()
+
+
+def _twofa_sign(raw):
+    key = str(app.config.get('SECRET_KEY') or '').encode()
+    return hmac.new(key, raw.encode(), hashlib.sha256).hexdigest()
+
+
+def create_twofa_challenge(user_id, phone, remember=False, agreement=False,
+                           method='password', qr_token=None):
+    payload = {
+        'uid': int(user_id),
+        'phone': phone or '',
+        'exp': int(time.time()) + TWOFA_CHALLENGE_TTL,
+        'nonce': secrets.token_hex(12),
+        'remember': bool(remember),
+        'agreement': bool(agreement),
+        'method': method,
+    }
+    if qr_token:
+        payload['qr'] = qr_token
+    raw = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(',', ':')).encode()).decode().rstrip('=')
+    return raw + '.' + _twofa_sign(raw)
+
+
+def parse_twofa_challenge(token):
+    """Проверяет подпись и срок; None — если challenge недействителен."""
+    try:
+        raw, sig = (token or '').rsplit('.', 1)
+        if not hmac.compare_digest(sig, _twofa_sign(raw)):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(
+            raw + '=' * (-len(raw) % 4)).decode())
+        if int(payload.get('exp') or 0) < time.time():
+            return None
+        if payload.get('nonce') in _TWOFA_USED_NONCES:
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def consume_twofa_challenge(payload):
+    if not payload:
+        return
+    _TWOFA_USED_NONCES.add(payload.get('nonce'))
+    if len(_TWOFA_USED_NONCES) > 5000:
+        _TWOFA_USED_NONCES.clear()
+
+
+def twofa_required_response(user, phone, remember=False, agreement=False,
+                            method='password', qr_token=None):
+    """Ответ клиенту: нужен облачный пароль (второй этап входа)."""
+    info = get_cloud_password_info(user['id']) or {}
+    return jsonify({
+        'success': False,
+        'twofa_required': True,
+        'phone': phone or user.get('phone') or '',
+        'hint': info.get('hint') or None,
+        'challenge': create_twofa_challenge(
+            user['id'], phone or user.get('phone') or '', remember,
+            agreement, method, qr_token),
+    })
 
 
 # CSRF-защита: каждый не-GET запрос к API должен нести заголовок X-CSRF-Token
@@ -650,6 +727,7 @@ def complete_login(user, remember=False, notify=True, method='password',
             method_txt = {
                 'code': '🔢 код входа',
                 'password': '🔑 пароль',
+                'qr': '📷 QR-код (подключение устройства)',
             }.get(method, '🔑 пароль')
             msg = (
                 f"🔐 Новый вход в аккаунт\n\n"
@@ -765,10 +843,9 @@ def auth():
                 # --- Этап 2: облачный пароль поверх кода входа ---
                 info = get_cloud_password_info(user['id'])
                 if info and info.get('enabled'):
-                    return jsonify({
-                        'success': False, 'twofa_required': True,
-                        'phone': phone, 'hint': info.get('hint') or None
-                    })
+                    return twofa_required_response(
+                        user, phone, remember,
+                        request.form.get('agreement_accepted') == 'on', method='code')
                 return complete_login(
                     user, remember, method='code',
                     accept_agreement=request.form.get('agreement_accepted') == 'on')
@@ -789,6 +866,12 @@ def auth():
                                 'banned': True, 'ban_reason': info['ban_reason']}), 403
             if not user['registration_complete']:
                 return jsonify({'error': 'Регистрация не завершена. Используйте регистрацию.'}), 400
+            # Облачный пароль требуется при ЛЮБОМ входе, не только по коду
+            info = get_cloud_password_info(user['id'])
+            if info and info.get('enabled'):
+                return twofa_required_response(
+                    user, phone, remember,
+                    request.form.get('agreement_accepted') == 'on', method='password')
             return complete_login(
                 user, remember, method='password',
                 accept_agreement=request.form.get('agreement_accepted') == 'on')
@@ -1532,6 +1615,74 @@ def api_get_chats_list():
             c['last_seen'] = None
 
     return jsonify(chats)
+
+
+# ---------------------- АРХИВ ЧАТОВ ----------------------
+@app.route('/api/get_archived')
+def api_get_archived():
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    return jsonify(get_archived_chats(session['user_id']))
+
+
+@app.route('/api/archive_chat', methods=['POST'])
+def api_archive_chat():
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or {}
+    chat_type = str(data.get('chat_type') or '').strip()
+    chat_id = data.get('chat_id')
+    if chat_type not in ('personal', 'group', 'channel') or not chat_id:
+        return jsonify({'success': False, 'error': 'Неверный чат'}), 400
+    ok = archive_chat(session['user_id'], chat_type, chat_id)
+    return jsonify({'success': bool(ok)})
+
+
+@app.route('/api/unarchive_chat', methods=['POST'])
+def api_unarchive_chat():
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or {}
+    chat_type = str(data.get('chat_type') or '').strip()
+    chat_id = data.get('chat_id')
+    if chat_type not in ('personal', 'group', 'channel') or not chat_id:
+        return jsonify({'success': False, 'error': 'Неверный чат'}), 400
+    unarchive_chat(session['user_id'], chat_type, chat_id)
+    return jsonify({'success': True})
+
+
+@app.route('/api/mark_all_read', methods=['POST'])
+def api_mark_all_read():
+    """Прочитать всё: во всех чатах или в одном (chat_type + chat_id)."""
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or {}
+    chat_type = data.get('chat_type')
+    chat_id = data.get('chat_id')
+    if chat_type and chat_id:
+        if chat_type not in ('personal', 'group', 'channel'):
+            return jsonify({'success': False, 'error': 'Неверный чат'}), 400
+        res = mark_messages_read(session['user_id'], chat_type, int(chat_id))
+    else:
+        res = mark_messages_read(session['user_id'])
+
+    # Отправителям личных сообщений — галочки «прочитано»
+    for chat_id_key, msg_ids in (res.get('personal') or {}).items():
+        try:
+            conn = get_db()
+            cur = dict_cursor(conn)
+            cur.execute('SELECT user1_id, user2_id FROM chats WHERE id = %s', (chat_id_key,))
+            row = cur.fetchone()
+            conn.close()
+            if not row:
+                continue
+            other = row['user2_id'] if row['user1_id'] == session['user_id'] else row['user1_id']
+            socketio.emit('messages_read', {
+                'chat_id': chat_id_key, 'message_ids': msg_ids
+            }, room=f"user_{other}")
+        except Exception:
+            pass
+    return jsonify({'success': True, 'total': res.get('total', 0)})
 
 
 @app.route('/api/get_group/<int:group_id>')
@@ -6842,6 +6993,13 @@ def api_2fa_setup():
     pw = data.get('password') or ''
     if len(pw) < 4:
         return jsonify({'success': False, 'error': 'Пароль минимум 4 символа'}), 400
+    existing = get_cloud_password_info(session['user_id']) or {}
+    if existing.get('enabled'):
+        # Смена пароля из угнанной сессии не должна отключать защиту:
+        # сначала подтвердите текущий облачный пароль.
+        if not check_cloud_password(session['user_id'], data.get('current_password') or ''):
+            return jsonify({'success': False,
+                            'error': 'Введите текущий двухфакторный пароль'}), 403
     set_cloud_password(session['user_id'], pw, data.get('hint'), data.get('recovery_email'))
     try:
         send_system_message(session['user_id'],
@@ -6868,38 +7026,49 @@ def api_2fa_disable():
 @app.route('/api/2fa/verify', methods=['POST'])
 @rate_limit(limit=10, window=60)
 def api_2fa_verify():
-    """Проверка облачного пароля после входа по коду (этап 2)."""
-    data = request.get_json(silent=True) or {}
-    phone = '+' + re.sub(r'\D', '', str(data.get('phone') or '')).lstrip('+')
-    pw = data.get('password') or ''
-    accept_agreement = str(data.get('agreement_accepted', '')).lower() in ('1', 'true', 'on', 'yes')
-    if not phone or not pw:
-        return jsonify({'success': False, 'error': 'Введите телефон и облачный пароль'}), 400
+    """Второй этап входа: облачный пароль + одноразовый challenge.
 
-    lock_key = auth_failure_key('2fa', phone)
+    Challenge выдаётся только после успешной проверки первого фактора
+    (пароля, кода входа или подтверждённого QR), поэтому одним облачным
+    паролем войти нельзя.
+    """
+    data = request.get_json(silent=True) or {}
+    pw = data.get('password') or ''
+    payload = parse_twofa_challenge(data.get('challenge') or '')
+    if not payload:
+        return jsonify({'success': False,
+                        'error': 'Подтверждение входа истекло. Войдите заново.'}), 400
+    if not pw:
+        return jsonify({'success': False, 'error': 'Введите облачный пароль'}), 400
+
+    phone = payload.get('phone') or ''
+    lock_key = auth_failure_key('2fa', phone or payload.get('uid'))
     locked = auth_locked_response(lock_key)
     if locked:
         return locked
 
-    user = check_phone_exists(phone)
-    if not user:
+    user = get_user_by_id(payload.get('uid'))
+    if not user or user.get('is_deleted'):
         return jsonify({'success': False, 'error': 'Аккаунт не найден'}), 404
     if is_user_banned(user['id']):
         return jsonify({'success': False, 'error': 'Аккаунт заблокирован'}), 403
 
     res = check_cloud_password(user['id'], pw)
     if res is None:
-        # 2FA не настроена — вход разрешён
-        return jsonify({'success': True, 'twofa_required': False,
-                        'redirect': url_for('chat_page')})
+        # 2FA успели отключить, пока шёл вход
+        res = True
     if not res:
         note_auth_failure(lock_key)
         return jsonify({'success': False, 'error': 'Неверный облачный пароль'}), 401
 
     clear_auth_failures(lock_key)
-    user = get_user_by_id(user['id'])
-    complete_login(user, True, method='code', accept_agreement=accept_agreement)
-    # complete_login() возвращает Response с redirect — для JS отдаём сам URL
+    # QR-вход закрывается только вместе с успешным вторым этапом
+    if payload.get('qr') and not consume_qr_login(payload['qr']):
+        return jsonify({'success': False, 'error': 'QR-код уже использован'}), 400
+    consume_twofa_challenge(payload)
+    complete_login(user, bool(payload.get('remember')),
+                   method=payload.get('method') or 'password',
+                   accept_agreement=bool(payload.get('agreement')))
     return jsonify({'success': True, 'twofa_required': True,
                     'redirect': url_for('chat_page')})
 
@@ -6941,6 +7110,170 @@ def api_2fa_recover():
     except Exception:
         pass
     return jsonify({'success': True})
+
+
+# ---------------------- ВХОД ПО QR-КОДУ ----------------------
+# Схема: страница входа показывает QR (GET/POST /api/qr_login/new) и
+# опрашивает статус. Уже вошедшее устройство открывает
+# Настройки → Активные сессии → «Подключить устройство», сканирует QR и
+# подтверждает вход. Только после этого новое устройство получает сессию,
+# а при включённом 2FA — ещё и облачный пароль.
+def _qr_svg(data):
+    """QR-код как SVG (библиотека qrcode; без картинок и зависимостей от Pillow)."""
+    import qrcode
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,
+                      border=2, box_size=8)
+    qr.add_data(data)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    n = len(matrix)
+    cell = 8
+    size = n * cell
+    parts = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
+        'viewBox="0 0 %d %d" shape-rendering="crispEdges">' % (size, size, size, size),
+        '<rect width="100%" height="100%" fill="#fff"/>',
+    ]
+    for y, row in enumerate(matrix):
+        for x, value in enumerate(row):
+            if value:
+                parts.append('<rect x="%d" y="%d" width="%d" height="%d" fill="#000"/>'
+                             % (x * cell, y * cell, cell, cell))
+    parts.append('</svg>')
+    return ''.join(parts)
+
+
+def _mask_phone(phone):
+    digits = re.sub(r'\D', '', str(phone or ''))
+    if len(digits) < 4:
+        return phone or ''
+    return '+' + digits[0] + '•' * max(0, len(digits) - 3) + digits[-2:]
+
+
+def _qr_expired(row):
+    exp = (row or {}).get('expires_at')
+    if not exp:
+        return True
+    if isinstance(exp, str):
+        try:
+            exp = datetime.fromisoformat(exp.replace('Z', '+00:00'))
+        except ValueError:
+            return True
+    if getattr(exp, 'tzinfo', None) is not None:
+        return exp.timestamp() < time.time()
+    return exp < get_moscow_datetime()
+
+
+def _client_ip():
+    return (request.headers.get('X-Forwarded-For', '').split(',')[0].strip()
+            or request.remote_addr or '')
+
+
+@app.route('/api/qr_login/new', methods=['POST'])
+@rate_limit(limit=15, window=60)
+def api_qr_login_new():
+    cleanup_qr_logins()
+    token = secrets.token_urlsafe(32)
+    create_qr_login(token, _client_ip(), request.headers.get('User-Agent', ''), ttl=120)
+    login_url = request.host_url.rstrip('/') + '/auth?qr=' + token
+    try:
+        qr_svg = _qr_svg(login_url)
+    except Exception as e:
+        print('[qr] generation failed: %s' % e)
+        return jsonify({'success': False,
+                        'error': 'QR-код недоступен: установите qrcode из requirements.txt'}), 500
+    return jsonify({'success': True, 'token': token, 'expires_in': 120,
+                    'url': login_url, 'qr_svg': qr_svg})
+
+
+@app.route('/api/qr_login/poll/<token>')
+@rate_limit(limit=180, window=60)
+def api_qr_login_poll(token):
+    row = get_qr_login(token)
+    if not row:
+        return jsonify({'status': 'missing'}), 404
+    if row['status'] in ('pending', 'approved') and _qr_expired(row):
+        return jsonify({'status': 'expired'})
+    out = {'status': row['status']}
+    if row['status'] == 'approved':
+        user = get_user_by_id(row['user_id'])
+        info = get_cloud_password_info(row['user_id']) or {}
+        out.update({
+            'phone': _mask_phone(user.get('phone') if user else ''),
+            'display_name': (user.get('display_name') or user.get('username') or '') if user else '',
+            'twofa_required': bool(info.get('enabled')),
+            'hint': info.get('hint') or None,
+        })
+    return jsonify(out)
+
+
+@app.route('/api/qr_login/info/<token>')
+def api_qr_login_info(token):
+    """Данные устройства, которое просит вход (показывает подтверждающий)."""
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    row = get_qr_login(token)
+    if not row or row['status'] != 'pending' or _qr_expired(row):
+        return jsonify({'success': False, 'error': 'QR-код недействителен или истёк'}), 404
+    device, device_type = get_device_name(row.get('client_agent') or '')
+    return jsonify({'success': True, 'device': device, 'device_type': device_type,
+                    'ip': row.get('client_ip') or '', 'created_at': str(row.get('created_at') or '')})
+
+
+@app.route('/api/qr_login/approve', methods=['POST'])
+@rate_limit(limit=30, window=60)
+def api_qr_login_approve():
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or {}
+    token = str(data.get('token') or '').strip()
+    row = get_qr_login(token)
+    if not row or row['status'] != 'pending' or _qr_expired(row):
+        return jsonify({'success': False, 'error': 'QR-код недействителен или истёк'}), 404
+    ok = approve_qr_login(token, session['user_id'], _client_ip(),
+                         request.headers.get('User-Agent', ''))
+    if not ok:
+        return jsonify({'success': False, 'error': 'Не удалось подтвердить вход'}), 400
+    return jsonify({'success': True})
+
+
+@app.route('/api/qr_login/reject', methods=['POST'])
+def api_qr_login_reject():
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or {}
+    reject_qr_login(str(data.get('token') or '').strip())
+    return jsonify({'success': True})
+
+
+@app.route('/api/qr_login/confirm', methods=['POST'])
+@rate_limit(limit=15, window=60)
+def api_qr_login_confirm():
+    """Завершает QR-вход: сразу или через облачный пароль (при 2FA)."""
+    data = request.get_json(silent=True) or {}
+    token = str(data.get('token') or '').strip()
+    agreement = str(data.get('agreement_accepted', '')).lower() in ('1', 'true', 'on', 'yes')
+    row = get_qr_login(token)
+    if not row or row['status'] != 'approved' or _qr_expired(row):
+        return jsonify({'success': False, 'error': 'QR-код недействителен или истёк'}), 400
+    user = get_user_by_id(row['user_id'])
+    if not user or user.get('is_deleted') or not user.get('registration_complete'):
+        return jsonify({'success': False, 'error': 'Аккаунт недоступен'}), 403
+    if is_user_banned(user['id']):
+        return jsonify({'success': False, 'error': 'Аккаунт заблокирован'}), 403
+
+    info = get_cloud_password_info(user['id']) or {}
+    if info.get('enabled'):
+        # Второй этап обязателен и для QR-входа. Проверка пароля и закрытие
+        # QR-токена происходят в /api/2fa/verify по challenge.
+        return twofa_required_response(
+            user, user.get('phone') or '', remember=True, agreement=agreement,
+            method='qr', qr_token=token)
+
+    if not consume_qr_login(token):
+        return jsonify({'success': False, 'error': 'QR-код уже использован'}), 400
+    complete_login(user, True, method='qr', accept_agreement=agreement)
+    return jsonify({'success': True, 'redirect': url_for('chat_page')})
 
 
 # ---------------------- PASSCODE (блокировка приложения) ----------------------

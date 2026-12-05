@@ -227,12 +227,42 @@ function renderChatsListForFolder(chats) {
 
     const folder = foldersData.find(f => f.id === currentFolderId);
     const isDefaultFolder = folder && folder.is_default;
+    const archiveMode = isDefaultFolder && typeof archiveView !== 'undefined' && archiveView;
 
-    container.innerHTML = '';
+    // Архивные чаты не показываем в обычной ленте (в папках тоже), а в
+    // режиме «Архив» — наоборот, оставляем только их.
+    if (typeof isChatArchived === 'function') {
+        chats = (chats || []).filter(chat => {
+            const type = chat.chat_type || 'personal';
+            const id = chat.chat_id || chat.id || chat.group_id || chat.channel_id;
+            const archived = isChatArchived(type, id);
+            return archiveMode ? archived : !archived;
+        });
+    }
+
+    const archiveHeader = archiveMode ? `
+        <div class="archive-view-header">
+            <button type="button" class="archive-back-btn" onclick="exitArchiveView()">
+                <i class="fas fa-arrow-left"></i>
+            </button>
+            <span class="archive-view-title">Архив</span>
+            <button type="button" class="archive-readall-btn" onclick="markAllRead()" title="Прочитать всё">
+                <i class="fas fa-check-double"></i>
+            </button>
+        </div>` : '';
+
+    container.innerHTML = archiveHeader;
 
     if (!chats || !chats.length) {
-        if (isDefaultFolder) {
-            container.innerHTML = `
+        if (archiveMode) {
+            container.innerHTML += `
+                <div class="empty-state">
+                    <i class="fas fa-box-open"></i>
+                    <p>Архив пуст</p>
+                </div>
+            `;
+        } else if (isDefaultFolder) {
+            container.innerHTML += `
                 <div class="empty-state">
                     <i class="fas fa-comment-dots"></i>
                     <p>У вас пока нет чатов</p>
@@ -265,7 +295,7 @@ function renderChatsListForFolder(chats) {
         return false;
     };
 
-    container.innerHTML = chats.map(chat => {
+    container.innerHTML += chats.map(chat => {
         let chatType = chat.chat_type || 'personal';
         let chatId = chat.chat_id || chat.id;
         let name = chat.chat_name || chat.name || 'Чат';
@@ -316,8 +346,14 @@ function renderChatsListForFolder(chats) {
             <div class="chat-item ${isPinned ? 'pinned' : ''} ${active ? 'active' : ''}"
                  data-chat-id="${dataChatId}"
                  data-chat-type="${chatType}"
+                 data-real-chat-id="${chatId}"
                  onclick="openChatFromFolder(${openParams})"
+                 oncontextmenu="return showChatItemMenu(event, this)"
                  style="height: 68px; min-height: 68px; display: flex; align-items: center; padding: 12px 16px; gap: 12px; box-sizing: border-box; cursor: pointer;">
+                ${archiveMode ? `<div class="pin-button archive-unbtn" title="Вернуть из архива"
+                    onclick="event.stopPropagation();setChatArchived('${chatType}', ${chatId}, false)">
+                    <i class="fas fa-box-open"></i>
+                </div>` : ''}
                 <div class="chat-avatar ${avatarClass}"
                      style="width: 52px; height: 52px; min-width: 52px; min-height: 52px; border-radius: 50%; flex-shrink: 0; overflow: hidden; display: flex; align-items: center; justify-content: center;">
                     ${avatarContent}
