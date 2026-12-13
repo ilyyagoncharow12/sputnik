@@ -3455,6 +3455,110 @@ def cleanup_orphans(dry_run=True, passes=6):
     return {'total': total, 'steps': removed[:80], 'dry_run': bool(dry_run)}
 
 
+# ---------- ГАРБАДЖ-КОЛЛЕКТОР МЕДИАФАЙЛОВ ----------
+# Таблицы и колонки, в которых хранятся пути к загруженным файлам.
+# Значения могут быть вида 'static/uploads/photos/xxx.png',
+# 'uploads/avatars/xxx.png', 'static/avatar-swg/avatar7.png' и т.п.
+_MEDIA_COLUMNS = (
+    ('users', 'avatar'),
+    ('users', 'banner_image'),
+    ('users', 'wallpaper_image'),
+    ('messages', 'file_path'),
+    ('stories', 'file_path'),
+    ('stories', 'music'),
+    ('stickers', 'file_path'),
+    ('favorites', 'file_path'),
+    ('user_playlist', 'file_path'),
+    ('groups', 'avatar'),
+    ('channels', 'avatar'),
+    ('scheduled_messages', 'file_path'),
+)
+
+
+def _normalize_media_path(value):
+    """Приводит путь из БД к каноничному виду 'static/...' или ''."""
+    if not value:
+        return ''
+    p = str(value).strip().replace('\\', '/')
+    # Убираем ведущий слэш и posibles схемы
+    p = p.lstrip('/')
+    if p.startswith('static/'):
+        return p
+    if p.startswith('uploads/'):
+        return 'static/' + p
+    # Любой другой путь считаем файлом внутри static/uploads
+    if '/' not in p and '.' in p:
+        return 'static/uploads/' + p
+    return p
+
+
+def media_file_references():
+    """Множество путей (относительно корня проекта), на которые ссылается БД."""
+    refs = set()
+    conn = get_db()
+    cur = dict_cursor(conn)
+    try:
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        tables = {r['name'] for r in cur.fetchall()}
+        for table, col in _MEDIA_COLUMNS:
+            if table not in tables:
+                continue
+            cur.execute('PRAGMA table_info(%s)' % table)
+            cols = {r['name'] for r in cur.fetchall()}
+            if col not in cols:
+                continue
+            cur.execute('SELECT %s FROM %s WHERE %s IS NOT NULL AND %s != \'\'' % (col, table, col, col))
+            for row in cur.fetchall():
+                np = _normalize_media_path(row[col])
+                if np:
+                    refs.add(np)
+    finally:
+        conn.close()
+    return refs
+
+
+def garbage_collect_media(dry_run=True):
+    """Удаляет файлы из static/uploads, на которые больше никто не ссылается в БД.
+
+    Возвращает {'removed': [...], 'kept': N, 'dry_run': bool}.
+    Не трогает системные файлы (avatar-swg, favicon, css, js и т.п.) —
+    только содержимое static/uploads и вложенные папки.
+    """
+    import os
+    refs = media_file_references()
+    uploads_root = os.path.abspath('static/uploads')
+    removed = []
+    kept = 0
+    if not os.path.isdir(uploads_root):
+        return {'removed': removed, 'kept': kept, 'dry_run': bool(dry_run)}
+
+    for root, _dirs, files in os.walk(uploads_root):
+        for name in files:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, os.path.abspath('static')).replace('\\', '/')
+            if rel in refs:
+                kept += 1
+                continue
+            removed.append(rel)
+            if not dry_run:
+                try:
+                    os.remove(full)
+                except OSError:
+                    pass
+    # Удаляем теперь пустые подпапки внутри uploads
+    if not dry_run:
+        for root, dirs, _files in os.walk(uploads_root, topdown=False):
+            for d in dirs:
+                dp = os.path.join(root, d)
+                try:
+                    if not os.listdir(dp):
+                        os.rmdir(dp)
+                except OSError:
+                    pass
+    return {'removed': removed[:200], 'removed_total': len(removed),
+            'kept': kept, 'dry_run': bool(dry_run)}
+
+
 # ----- Телеграм: просмотры постов канала и мьют уведомлений -----
 
 def add_channel_post_view(message_id, user_id):

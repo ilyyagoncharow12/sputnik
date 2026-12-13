@@ -102,6 +102,7 @@ from database import (
     add_channel_post_view, is_chat_muted, set_chat_mute,
     # обслуживание БД (раздел 4A CHANGELOG)
     db_health, backup_database, cleanup_orphans,
+    media_file_references, garbage_collect_media,
     # v0.58.0 — кружки, альбомы, форматирование, стикеры, премиум, 2FA, passcode
     get_user_premium, is_premium_active, set_user_premium_emoji,
     _premium_pack,
@@ -180,9 +181,31 @@ app.session_interface = JwtSessionInterface(SESSION_COOKIE_NAME)
 
 
 @app.after_request
-def no_store_html(response):
+def security_headers(response):
+    # HTML-страницы — не кэшируем
     if 'text/html' in (response.headers.get('Content-Type') or ''):
         response.headers['Cache-Control'] = 'no-store'
+
+    # Clickjacking: запрещаем встраивание сайта в iframe на чужих сайтах
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+
+    # Content Security Policy: только свои ресурсы, инлайн-скрипты разрешены
+    # (проект использует инлайн-JS в шаблонах; при необходимости ужесточить
+    # через nonce после вынесения всего JS во внешние файлы).
+    csp = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self' ws: wss:; "
+        "font-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none';"
+    )
+    response.headers['Content-Security-Policy'] = csp
     return response
 
 
@@ -4652,6 +4675,13 @@ def _resolve_media_path(file_path):
 
 @app.route('/uploads/<path:filename>')
 def uploaded_file(filename):
+    """Отдаёт загруженные файлы только авторизованным пользователям.
+
+    Прямая ссылка на вложение/аватарку больше не утекает в посторонние
+    браузеры — без активной сессии отдаём 401.
+    """
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
     return send_file(_safe_file(app.config['UPLOAD_FOLDER'], filename))
 
 
@@ -6688,6 +6718,30 @@ def api_db_cleanup_orphans():
         return jsonify({'success': True, 'report': report})
 
     return jsonify({'success': True, 'report': cleanup_orphans(dry_run=True)})
+
+
+@app.route('/api/admin/media-gc', methods=['POST'])
+def api_admin_media_gc():
+    """Сборка мусора для медиафайлов: удаляет файлы из static/uploads,
+    на которые больше никто не ссылается в БД (удаленные сообщения,
+    истории, аватарки удалённых аккаунтов и т.п.).
+
+    По умолчанию — только показать, что будет удалено (dry_run).
+    Настоящая чистка требует apply=True и confirm='DELETE'.
+    Доступно только администраторам/защищённым аккаунтам.
+    """
+    if not _maintenance_allowed():
+        return _maintenance_deny()
+
+    data = request.get_json(silent=True) or {}
+    if data.get('apply'):
+        if data.get('confirm') != 'DELETE':
+            return jsonify({'success': False,
+                            'error': 'Нужна подтверждение: confirm=DELETE'}), 400
+        report = garbage_collect_media(dry_run=False)
+        return jsonify({'success': True, 'report': report})
+
+    return jsonify({'success': True, 'report': garbage_collect_media(dry_run=True)})
 
 
 # ---------------------- ПРЕМИУМ ----------------------
